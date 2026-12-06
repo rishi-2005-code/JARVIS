@@ -2,7 +2,7 @@
 
 One place owns the recurring "ticks" (package sweep, health sweep, hazard sweep,
 document ingest, …). Each task is named and tracked — last run, last success,
-duration, run/error counts — so diagnostics can show whether a sweep is actually
+duration, run/error/skip counts — so diagnostics can show whether a sweep is actually
 firing, and a task that starts failing becomes visible instead of silent.
 
 Registration goes through Home Assistant's async_track_time_interval; the unsub
@@ -13,6 +13,7 @@ Home Assistant.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from datetime import timedelta
 from typing import Callable, Optional
@@ -23,7 +24,7 @@ _LOGGER = logging.getLogger(__name__)
 class _Task:
     __slots__ = ("name", "interval_s", "cb", "unsub", "last_run", "last_success",
                  "last_duration_ms", "run_count", "error_count",
-                 "consecutive_errors", "last_error")
+                 "consecutive_errors", "last_error", "running", "skipped_count")
 
     def __init__(self, name: str, interval_s: float, cb):
         self.name = name
@@ -37,6 +38,8 @@ class _Task:
         self.error_count = 0
         self.consecutive_errors = 0
         self.last_error = ""
+        self.running = False
+        self.skipped_count = 0
 
 
 class JarvisScheduler:
@@ -60,8 +63,17 @@ class JarvisScheduler:
         if name in self._tasks:
             _LOGGER.debug("scheduler: task '%s' already registered; skipping", name)
             return False
-        secs = (interval.total_seconds()
-                if isinstance(interval, timedelta) else float(interval))
+        try:
+            secs = (interval.total_seconds()
+                    if isinstance(interval, timedelta) else float(interval))
+            if not math.isfinite(secs) or secs <= 0:
+                raise ValueError("interval must be finite and positive")
+            period = timedelta(seconds=secs)
+            if period <= timedelta(0):
+                raise ValueError("interval rounds to zero")
+        except (TypeError, ValueError, OverflowError) as exc:
+            _LOGGER.warning("scheduler: invalid interval for '%s': %s", name, exc)
+            return False
         task = _Task(name, secs, cb)
 
         async def _wrapped(now=None):
@@ -69,7 +81,7 @@ class JarvisScheduler:
 
         tracker = self._tracker or self._default_tracker
         try:
-            task.unsub = tracker(self._hass, _wrapped, timedelta(seconds=secs))
+            task.unsub = tracker(self._hass, _wrapped, period)
         except Exception as exc:
             _LOGGER.warning("scheduler: could not register '%s': %s", name, exc)
             return False
@@ -78,9 +90,18 @@ class JarvisScheduler:
 
     async def _run(self, task: _Task, now=None) -> None:
         """Run one tick, recording timing and outcome. A failing tick is logged
-        and counted, never propagated (an errored sweep can't crash the timer)."""
-        start = time.time()
-        task.last_run = start
+        and counted, never propagated (an errored sweep can't crash the timer).
+        Skip overlapping ticks rather than queueing duplicate work. Ignore timers
+        that were already removed, including callbacks queued before a reload.
+        """
+        if self._tasks.get(task.name) is not task:
+            return
+        if task.running:
+            task.skipped_count += 1
+            return
+        task.running = True
+        start = time.monotonic()
+        task.last_run = time.time()
         task.run_count += 1
         try:
             await task.cb(now)
@@ -94,7 +115,8 @@ class JarvisScheduler:
             _LOGGER.warning("scheduler: task '%s' failed (%dx in a row): %s",
                             task.name, task.consecutive_errors, exc)
         finally:
-            task.last_duration_ms = int((time.time() - start) * 1000)
+            task.last_duration_ms = int((time.monotonic() - start) * 1000)
+            task.running = False
 
     def status(self) -> list:
         """A snapshot of every task, for diagnostics."""
@@ -111,6 +133,8 @@ class JarvisScheduler:
                 "last_duration_ms": t.last_duration_ms,
                 "last_error": t.last_error,
                 "healthy": t.consecutive_errors == 0,
+                "running": t.running,
+                "skipped_ticks": t.skipped_count,
             })
         return out
 

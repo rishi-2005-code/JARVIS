@@ -1,6 +1,11 @@
 """Tests for the central periodic-task scheduler (scheduler.py)."""
 from __future__ import annotations
 
+import asyncio
+from datetime import timedelta
+
+import pytest
+
 
 class _FakeTracker:
     """Captures registered callbacks + intervals and hands back an unsub that
@@ -113,3 +118,101 @@ def test_shutdown_is_idempotent(load):
     s.add("a", 10, cb)
     assert s.shutdown() == 1
     assert s.shutdown() == 0        # safe to call twice
+
+
+async def test_slow_tick_skips_overlap_but_other_tasks_run(load):
+    tr = _FakeTracker()
+    s = _sched(load, tr)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    hits = []
+
+    async def slow(now=None):
+        hits.append("slow")
+        started.set()
+        await release.wait()
+
+    async def fast(now=None):
+        hits.append("fast")
+
+    s.add("slow", 1, slow)
+    s.add("fast", 1, fast)
+    wrapped = tr.registered[0][0]
+    first = asyncio.create_task(wrapped())
+    try:
+        await started.wait()
+        await wrapped()
+        await tr.registered[1][0]()
+        st = s.status()[0]
+        assert st["running"] is True
+        assert st["skipped_ticks"] == 1
+        assert st["runs"] == 1 and st["errors"] == 0
+        assert hits == ["slow", "fast"]
+    finally:
+        release.set()
+        await first
+    assert s.status()[0]["running"] is False
+    await wrapped()
+    assert hits == ["slow", "fast", "slow"]
+    assert s.status()[0]["runs"] == 2
+
+
+async def test_cancelled_tick_releases_running_guard(load):
+    tr = _FakeTracker()
+    s = _sched(load, tr)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def cb(now=None):
+        started.set()
+        await release.wait()
+
+    s.add("t", 1, cb)
+    wrapped = tr.registered[0][0]
+    first = asyncio.create_task(wrapped())
+    await started.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert s.status()[0]["running"] is False
+    release.set()
+    await wrapped()
+    assert s.status()[0]["runs"] == 2
+    assert s.status()[0]["errors"] == 0
+
+
+async def test_stale_callback_ignored_after_shutdown_and_readd(load):
+    tr = _FakeTracker()
+    s = _sched(load, tr)
+    hits = []
+
+    async def old(now=None):
+        hits.append("old")
+
+    async def new(now=None):
+        hits.append("new")
+
+    s.add("t", 1, old)
+    stale = tr.registered[0][0]
+    s.shutdown()
+    await stale()
+    s.add("t", 1, new)
+    await stale()
+    await tr.registered[1][0]()
+    assert hits == ["new"]
+    assert s.status()[0]["runs"] == 1
+
+
+@pytest.mark.parametrize("interval", [0, -1, float("nan"), float("inf"),
+                                      None, "bad", 1e30, 1e-10, timedelta(0)])
+def test_invalid_intervals_do_not_register(load, interval):
+    tr = _FakeTracker()
+    s = _sched(load, tr)
+
+    async def cb(now=None):
+        pass
+
+    assert s.add("bad", interval, cb) is False
+    assert s.task_names() == []
+    assert tr.registered == []
+    assert s.add("bad", 1, cb) is True
