@@ -24,6 +24,7 @@ import asyncio
 import logging
 import re
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -337,13 +338,19 @@ def _check_speech_entity(hass, domain: str, name: str, configured: str) -> dict:
 # ── aggregate ────────────────────────────────────────────────────────────────
 
 def _redact(url: str) -> str:
+    """Show the endpoint origin only; path, query and fragment may hold secrets."""
     try:
-        if "@" in url and "//" in url:
-            scheme, rest = url.split("//", 1)
-            return scheme + "//" + rest.split("@", 1)[1]
-    except Exception:
-        pass
-    return url
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return "[invalid endpoint]"
+        host = parsed.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        port = parsed.port
+        netloc = f"{host}:{port}" if port is not None else host
+        return urlunsplit((parsed.scheme, netloc, "", "", ""))
+    except (ValueError, TypeError, AttributeError):
+        return "[invalid endpoint]"
 
 
 def _check_cameras(hass) -> dict:

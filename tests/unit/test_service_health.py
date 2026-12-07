@@ -72,6 +72,13 @@ def test_redact_strips_credentials(sh):
     assert sh._redact("http://user:pass@host:11434") == "http://host:11434"
 
 
+def test_redact_removes_endpoint_secrets(sh):
+    assert sh._redact("https://user:secret@[::1]:443/private/token?key=secret#secret") == "https://[::1]:443"
+    assert sh._redact("https://example.test/v1?email=a@b.test") == "https://example.test"
+    assert sh._redact("https://user:secret@[bad") == "[invalid endpoint]"
+    assert sh._redact("not a url") == "[invalid endpoint]"
+
+
 def test_redact_leaves_plain_url(sh):
     assert sh._redact("http://gpu.local:11434") == "http://gpu.local:11434"
 
