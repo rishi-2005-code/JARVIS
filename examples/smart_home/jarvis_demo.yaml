@@ -1,0 +1,37 @@
+# Optional package for a disposable Home Assistant test instance.
+# No physical devices, cameras, locks, networks or other actuators.
+input_boolean:
+  jarvis_demo_lamp:
+    name: JARVIS Demo Lamp State
+    initial: false
+  jarvis_demo_occupied:
+    name: JARVIS Demo Occupancy
+    initial: false
+template:
+  - light:
+      - name: JARVIS Demo Lamp
+        unique_id: jarvis_demo_lamp
+        state: "{{ is_state('input_boolean.jarvis_demo_lamp', 'on') }}"
+        turn_on:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.jarvis_demo_lamp
+        turn_off:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.jarvis_demo_lamp
+  - binary_sensor:
+      - name: JARVIS Demo Occupancy
+        unique_id: jarvis_demo_occupancy
+        device_class: occupancy
+        state: "{{ is_state('input_boolean.jarvis_demo_occupied', 'on') }}"
+script:
+  jarvis_demo_reset:
+    alias: Reset JARVIS demo
+    mode: single
+    sequence:
+      - action: input_boolean.turn_off
+        target:
+          entity_id:
+            - input_boolean.jarvis_demo_lamp
+            - input_boolean.jarvis_demo_occupied
