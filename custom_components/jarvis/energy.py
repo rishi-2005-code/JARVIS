@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from typing import Optional
 
 _LOGGER = logging.getLogger(__name__)
@@ -236,7 +237,7 @@ def _never_shed(entity_id: str, name: str) -> bool:
     return any(tok in hay for tok in _NEVER_SHED)
 
 
-# ── current power picture (reuses appliance_monitor's meter discovery) ───────
+# ── current power picture ───────────────────────────────────────────────────
 
 def _power_unit(state) -> str:
     attrs = getattr(state, "attributes", None) or {}
@@ -265,9 +266,8 @@ def _read_whole_home_watts(hass, states=None) -> tuple[Optional[float], str]:
     JARVIS stops guessing the meter (issue #476 — auto-discovery could latch onto a
     Powerwall *max-discharge-capability* entity and raise constant false "over
     peak" alerts). When one is configured it is used exclusively: no silent revert
-    to the mis-detected sensor. Only when unset do the appliance-monitor /
-    heuristic discovery paths run, preserving existing installs. kW is normalised
-    to W; the value keeps its sign so export can be told from consumption."""
+    to the mis-detected sensor. Live and snapshot callers use the same ranking.
+    The value keeps its sign so export can be told from consumption."""
     configured = _cfg("energy_power_sensor", None)
     eid = None
     if configured:
@@ -275,19 +275,9 @@ def _read_whole_home_watts(hass, states=None) -> tuple[Optional[float], str]:
         if not eid.startswith("sensor."):
             return None, eid  # honour a misconfigured override (show no reading)
     if not eid:
-        if states is not None:
-            eid = _find_whole_home_meter(states)
-        else:
-            try:
-                from . import appliance_monitor
-                tracker = appliance_monitor._discover_whole_home_meter(hass)
-                # tracker exposes the entity; re-read its live value for freshness
-                eid = getattr(tracker, "entity_id", None) if tracker else None
-            except Exception:
-                eid = None
-        if not eid:
-            # fallback: scan for a plausible whole-home meter directly
-            eid = _fallback_meter(hass, states)
+        if states is None:
+            states = {s.entity_id: s for s in hass.states.async_all("sensor")}
+        eid = _find_whole_home_meter(states) or _fallback_meter(hass, states)
     if not eid:
         return None, ""
 
@@ -324,81 +314,44 @@ def power_sensor_candidates(hass, states=None) -> list:
     return out[:80]
 
 
+_METER_NAMES = ("electric consumption", "home energy", "total consumption",
+                "main power", "whole house", "grid consumption", "mains power",
+                "grid power", "whole home power", "net grid")
+_NOT_LIVE_POWER = re.compile(
+    r"\b(?:max(?:imum)?|min(?:imum)?|capability|capacity|limit|rated|setpoint)\b"
+)
+
+
+def _meter_readings(states):
+    """Skip unreadable sensors and power ratings when guessing a live meter."""
+    for eid, state in states.items():
+        if not eid.startswith("sensor."):
+            continue
+        attrs = getattr(state, "attributes", None) or {}
+        if not _power_unit(state) and attrs.get("device_class") != "power":
+            continue
+        watts = _watts(state)
+        name = str(attrs.get("friendly_name") or "").strip().lower()
+        label = f"{name} {eid}".replace("_", " ").replace("-", " ")
+        if watts is None or _NOT_LIVE_POWER.search(label):
+            continue
+        yield eid, watts, name, label
+
+
 def _find_whole_home_meter(states) -> Optional[str]:
-    candidates = []
-    for entity_id, state in states.items():
-        entity_id = getattr(state, "entity_id", entity_id)
-        if not entity_id.startswith("sensor."):
-            continue
-        dc = getattr(state, "attributes", {}).get("device_class", "")
-        unit = (getattr(state, "attributes", {}).get("unit_of_measurement") or "").lower()
-        fname = (getattr(state, "attributes", {}).get("friendly_name") or "").lower()
-        if dc != "power" and unit not in ("w", "kw"):
-            continue
-        if not any(kw in fname or kw.replace(" ", "_") in entity_id.lower()
-                   for kw in ("electric consumption", "home energy",
-                              "total consumption", "main power", "whole house",
-                              "grid consumption", "mains power")):
-            continue
-        import re as _re
-        has_suffix = bool(_re.search(r"\(\d+\)$", fname.strip()))
-        try:
-            watts = float(state.state) * (1000 if unit == "kw" else 1)
-        except (ValueError, TypeError):
-            watts = 0.0
-        candidates.append((entity_id, watts, has_suffix))
-    if not candidates:
-        return None
-    return max(candidates, key=lambda item: (not item[2], item[1]))[0]
+    candidates = [
+        (not re.search(r"\(\d+\)$", name), watts, eid)
+        for eid, watts, name, label in _meter_readings(states)
+        if any(hint in label for hint in _METER_NAMES)
+    ]
+    return max(candidates)[2] if candidates else None
 
 
 def _fallback_meter(hass, states=None) -> Optional[str]:
-    if states is not None:
-        candidates = []
-        for key, state in states.items():
-            eid = getattr(state, "entity_id", key)
-            if not eid.startswith("sensor."):
-                continue
-            dc = getattr(state, "attributes", {}).get("device_class", "")
-            unit = (getattr(state, "attributes", {}).get("unit_of_measurement") or "").lower()
-            fname = (getattr(state, "attributes", {}).get("friendly_name") or "").lower()
-            if dc != "power" and unit not in ("w", "kw"):
-                continue
-            for kw in ("electric consumption", "home energy", "total consumption",
-                       "main power", "whole house", "grid consumption", "mains power"):
-                if kw in fname:
-                    return eid
-            try:
-                watts = float(state.state) * (1000 if unit == "kw" else 1)
-            except (ValueError, TypeError):
-                watts = 0.0
-            candidates.append((eid, watts))
-        if candidates:
-            return max(candidates, key=lambda item: item[1])[0]
-        return None
-
-    candidates = []
-    for state in hass.states.async_all("sensor"):
-        eid = getattr(state, "entity_id", "")
-        if not eid.startswith("sensor."):
-            continue
-        dc = state.attributes.get("device_class", "")
-        unit = (state.attributes.get("unit_of_measurement") or "").lower()
-        fname = (state.attributes.get("friendly_name") or "").lower()
-        if dc != "power" and unit not in ("w", "kw"):
-            continue
-        for kw in ("electric consumption", "home energy", "total consumption",
-                   "main power", "whole house", "grid consumption", "mains power"):
-            if kw in fname:
-                return eid
-        try:
-            watts = float(state.state) * (1000 if unit == "kw" else 1)
-        except (ValueError, TypeError):
-            watts = 0.0
-        candidates.append((eid, watts))
-    if candidates:
-        return max(candidates, key=lambda item: item[1])[0]
-    return None
+    if states is None:
+        states = {s.entity_id: s for s in hass.states.async_all("sensor")}
+    candidates = [(watts, eid) for eid, watts, _, _ in _meter_readings(states)]
+    return max(candidates)[1] if candidates else None
 
 
 def _running_appliances(hass, states=None) -> list[dict]:

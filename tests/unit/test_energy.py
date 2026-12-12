@@ -314,3 +314,26 @@ def test_unreadable_power_does_not_break_status(energy, monkeypatch, raw, unit):
     assert report["candidates"][-1]["watts"] == -1250
     assert not any(c["watts"] is not None and c["entity"] == "sensor.grid"
                    for c in report["candidates"])
+
+
+def test_live_and_snapshot_choose_export_over_capacity_or_appliance(energy, monkeypatch):
+    monkeypatch.setattr(energy, "_cfg", _cfg_map(energy, {}))
+    states = {
+        eid: _State(value, "W", eid, device_class="power") for eid, value in [
+            ("sensor.grid_power_max", "12000"),
+            ("sensor.main_power", "unavailable"),
+            ("sensor.dryer", "3000"),
+            ("sensor.net_grid_power", "-540"),
+        ]
+    }
+    hass = _Hass(states, {"sensor": list(states.values())})
+    for snapshot in (None, states):
+        assert energy._read_whole_home_watts(hass, snapshot) == (-540, "sensor.net_grid_power")
+
+
+def test_capacity_alone_cannot_raise_peak_alert(energy, monkeypatch):
+    monkeypatch.setattr(energy, "_cfg", _cfg_map(energy, {}))
+    states = {"sensor.powerwall_max_discharge": _State("10000")}
+    report = energy.power_status(None, states)
+    assert report["meter"] == "" and report["watts"] is None
+    assert not report["over_peak"]
