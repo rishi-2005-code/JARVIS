@@ -356,3 +356,28 @@ def test_peak_margin_uses_grid_import(energy, monkeypatch, watts, margin, messag
     assert report["peak_margin_watts"] == margin
     assert report["over_peak"] == (margin is not None and margin <= 0)
     assert message in report["advice"][0]
+
+
+def test_duplicate_appliance_cannot_trigger_staggering(energy, monkeypatch):
+    monkeypatch.setattr(energy, "_cfg", _cfg_map(energy, {
+        "energy_power_sensor": "sensor.grid",
+        "appliances": [{"entity": "sensor.dryer"}, {"entity": " Sensor.Dryer "}],
+    }))
+    hass = _Hass({"sensor.grid": _State("9000"),
+                  "sensor.dryer": _State("3.2", "kW", friendly_name="Dryer")})
+    assert energy._running_appliances(hass) == [
+        {"entity": "sensor.dryer", "name": "Dryer", "watts": 3200, "shed_ok": True},
+    ]
+    assert energy.evaluate_for_proactive(hass) is None
+
+
+@pytest.mark.parametrize("names", [("Oven", "Fridge"), ("Fridge", "Oven")])
+def test_duplicate_alias_and_live_name_preserve_protection(energy, monkeypatch, names):
+    monkeypatch.setattr(energy, "_cfg", _cfg_map(energy, {"appliances": [
+        {"entity": "sensor.one", "name": name} for name in names
+    ] + [{"entity": "sensor.two", "name": "Outlet"}]}))
+    running = energy._running_appliances(None, {
+        "sensor.one": _State("121"), "sensor.two": _State("300", friendly_name="Server"),
+    })
+    assert [r["entity"] for r in running] == ["sensor.two", "sensor.one"]
+    assert not any(r["shed_ok"] for r in running)

@@ -361,26 +361,32 @@ def _fallback_meter(hass, states=None) -> Optional[str]:
 def _running_appliances(hass, states=None) -> list[dict]:
     """Declared appliances currently drawing power, from config + live sensors.
     Each: {name, entity, watts, shed_ok}."""
-    out = []
+    by_entity: dict[str, dict] = {}
     profile = _cfg("appliances", [])
     if not isinstance(profile, list):
-        return out
+        return []
     for ap in profile:
         if not isinstance(ap, dict):
             continue
-        name = str(ap.get("name", "") or "")
-        eid = str(ap.get("entity", "") or "")
+        name = str(ap.get("name") or "").strip()
+        eid = str(ap.get("entity") or "").strip().lower()
         if not eid:
+            continue
+        if eid in by_entity:
+            # A duplicate label must never undo protection on another entry.
+            if _never_shed(eid, name):
+                by_entity[eid]["shed_ok"] = False
             continue
         st = states.get(eid) if states is not None else hass.states.get(eid)
         watts = _watts(st)
-        if watts is not None and watts > 50.0:
-            out.append({
-                "name": name, "entity": eid, "watts": round(watts),
-                "shed_ok": not _never_shed(eid, name),
-            })
-    out.sort(key=lambda a: -a["watts"])
-    return out
+        if watts is None or watts <= 50.0:
+            continue
+        friendly = str((getattr(st, "attributes", None) or {}).get("friendly_name") or "")
+        by_entity[eid] = {
+            "name": name or friendly or eid, "entity": eid, "watts": round(watts),
+            "shed_ok": not _never_shed(eid, f"{name} {friendly}"),
+        }
+    return sorted(by_entity.values(), key=lambda a: -a["watts"])
 
 
 # ── public: status + advice ──────────────────────────────────────────────────
