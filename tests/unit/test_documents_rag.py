@@ -306,3 +306,42 @@ def test_upload_size_bound_covers_base64_padding_and_caps_allocation(docs, tmp_p
     assert not docs.save_uploaded_file("big.txt", _b64.b64encode(b"12345"))["ok"]
     monkeypatch.setattr(_b64, "b64decode", lambda *a, **kw: pytest.fail("should not decode"))
     assert "exceeds" in docs.save_uploaded_file("big.txt", "A" * 12)["error"]
+
+
+def test_library_skips_symlinks_in_both_scan_paths(stub_docs, tmp_path, monkeypatch):
+    docs, collection = stub_docs
+    directory = tmp_path / "docs"
+    directory.mkdir()
+    monkeypatch.setattr(docs, "DOCS_DIR", str(directory))
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep private")
+    link = directory / "alias.txt"
+    link.symlink_to(outside)
+    assert not docs.ingest_file(str(link))["ok"]
+    assert docs.ingest_directory(str(directory))["files_seen"] == 0
+    assert docs._watch_candidates([str(directory)], {}) == []
+    assert not docs._copy_into_docs(str(link))["ok"]
+    assert not docs.save_uploaded_file("alias.txt", _b64.b64encode(b"changed"))["ok"]
+    assert outside.read_text() == "keep private" and collection.count() == 0
+
+
+@pytest.mark.parametrize("watch", [False, True])
+def test_failed_publication_keeps_old_file_and_cleans_temp(docs, tmp_path, monkeypatch, watch):
+    directory = tmp_path / "docs"
+    directory.mkdir()
+    monkeypatch.setattr(docs, "DOCS_DIR", str(directory))
+    target = directory / "notes.md"
+    target.write_text("old")
+    incoming = tmp_path / target.name
+    incoming.write_text("new")
+
+    def fail_replace(src, dest):
+        assert src.read_text() == "new" and dest.read_text() == "old"
+        raise OSError("read-only destination")
+
+    monkeypatch.setattr(docs.os, "replace", fail_replace)
+    result = (docs._copy_into_docs(str(incoming)) if watch else
+              docs.save_uploaded_file(target.name, _b64.b64encode(b"new")))
+    assert not result["ok"] and "read-only" in result["error"]
+    assert list(directory.iterdir()) == [target]
+    assert target.read_text() == "old"

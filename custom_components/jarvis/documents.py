@@ -29,9 +29,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import logging
 import os
 import re
+import stat
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -253,6 +256,13 @@ def ingest_file(path: str) -> dict:
     with _INGEST_LOCK:
         _ensure_init()
         source = os.path.basename(path)
+        try:
+            info = Path(path).stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_MB * 1_000_000:
+                return {"source": source, "chunks": 0, "ok": False,
+                        "error": "expected a regular file within the size limit"}
+        except OSError as exc:
+            return {"source": source, "chunks": 0, "ok": False, "error": str(exc)}
         text, err = extract_text(path)
         if err:
             return {"source": source, "chunks": 0, "ok": False, "error": err}
@@ -388,18 +398,40 @@ def save_uploaded_file(filename: str, b64_content: str) -> dict:
         return {"ok": False, "error": "could not decode file content"}
     if len(raw) > limit:
         return too_large
+    return _publish_document(safe, io.BytesIO(raw))
+
+
+def _publish_document(name: str, stream) -> dict:
+    """Publish a complete file in one rename, leaving existing data on failure."""
+    directory = Path(DOCS_DIR)
+    dest = directory / name
+    temp = None
     try:
-        d = Path(DOCS_DIR)
-        d.mkdir(parents=True, exist_ok=True)
-        dest = d / safe
-        # resolve and re-check the destination stays inside DOCS_DIR
-        if not str(dest.resolve()).startswith(str(d.resolve())):
-            return {"ok": False, "error": "path escapes documents directory"}
-        dest.write_bytes(raw)
-        return {"ok": True, "filename": safe, "path": str(dest),
-                "bytes": len(raw)}
-    except Exception as exc:
+        directory.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink():
+            return {"ok": False, "error": "document destination is a symbolic link"}
+        size = 0
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as staging:
+            temp = Path(staging.name)
+            while block := stream.read(64 * 1024):
+                size += len(block)
+                if size > _MAX_FILE_MB * 1_000_000:
+                    return {"ok": False, "error": f"file exceeds {_MAX_FILE_MB}MB"}
+                staging.write(block)
+        if not size:
+            return {"ok": False, "error": "empty document"}
+        with _INGEST_LOCK:
+            os.replace(temp, dest)
+        temp = None
+        return {"ok": True, "filename": name, "path": str(dest), "bytes": size}
+    except OSError as exc:
         return {"ok": False, "error": f"write failed: {exc}"}
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError as exc:
+                _LOGGER.debug("document staging cleanup failed: %s", exc)
 
 
 async def save_and_ingest_upload(hass, filename: str, b64_content: str) -> dict:
@@ -481,7 +513,7 @@ def _watch_candidates(folders: list[str], seen: dict[str, float]) -> list[tuple[
                 continue
             for path in sorted(directory.iterdir()):
                 try:
-                    if not path.is_file() or path.suffix.lower() not in _SUPPORTED:
+                    if path.is_symlink() or not path.is_file() or path.suffix.lower() not in _SUPPORTED:
                         continue
                     stat = path.stat()
                 except OSError:
@@ -578,18 +610,19 @@ async def scan_watch_folders(hass) -> dict:
 
 def _copy_into_docs(src_path: str) -> dict:
     """Copy a watched file into DOCS_DIR (sanitized name). Never raises."""
-    import shutil
-    safe = _safe_filename(os.path.basename(src_path))
+    src = Path(src_path)
+    safe = _safe_filename(src.name)
     if not safe:
-        return {"ok": False}
+        return {"ok": False, "error": "unsupported document type"}
     try:
-        d = Path(DOCS_DIR)
-        d.mkdir(parents=True, exist_ok=True)
-        dest = d / safe
-        shutil.copy2(src_path, dest)
-        return {"ok": True, "path": str(dest), "filename": safe}
-    except Exception:
-        return {"ok": False}
+        if src.is_symlink() or not src.is_file():
+            return {"ok": False, "error": "expected a regular document file"}
+        if src.resolve() == (Path(DOCS_DIR) / safe).resolve():
+            return {"ok": False, "error": "document already in library"}
+        with src.open("rb") as stream:
+            return _publish_document(safe, stream)
+    except OSError as exc:
+        return {"ok": False, "error": f"copy failed: {exc}"}
 
 
 async def save_and_ingest_upload_from_path(hass, path: str) -> dict:
@@ -652,7 +685,7 @@ def ingest_directory(directory: str = DOCS_DIR) -> dict:
         results = []
         total_chunks = 0
         for f in sorted(d.iterdir()):
-            if not f.is_file() or f.suffix.lower() not in _SUPPORTED:
+            if f.is_symlink() or not f.is_file() or f.suffix.lower() not in _SUPPORTED:
                 continue
             try:
                 if f.stat().st_size > _MAX_FILE_MB * 1_000_000:
