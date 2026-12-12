@@ -210,9 +210,10 @@ async def _ping_ollama(hass, base: str) -> tuple[bool, str]:
                     return True, f"reachable — {n} model(s) available"
                 except Exception:
                     return True, "reachable"
-            return False, f"HTTP {resp.status} from {base}"
+            return False, f"HTTP {resp.status} from {_redact(base)}"
     except Exception as exc:
-        return False, f"unreachable: {exc}"
+        # Client exceptions may contain the complete request URL.
+        return False, f"unreachable: {type(exc).__name__}"
 
 
 async def _check_embeddings(hass) -> dict:

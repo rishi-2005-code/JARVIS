@@ -470,10 +470,34 @@ async def test_llm_ping_miss_becomes_idle_or_recent_ok(sh, monkeypatch):
     monkeypatch.setattr(sh, "_ping_ollama", lambda *args: _async_value((False, "unreachable")))
     sh._USAGE.clear()
     out = await sh._check_llm(_Hass({}))
-    assert out["status"] == "idle" and out["base"] == "http://ollama.local/v1"
+    assert out["status"] == "idle" and out["base"] == "http://ollama.local"
     sh.record_usage("llm", True)
     out = await sh._check_llm(_Hass({}))
     assert out["status"] == "ok" and "recent agent" in out["detail"]
+
+
+@pytest.mark.parametrize("failure", ["http", "client"])
+async def test_ping_error_detail_does_not_disclose_endpoint_secrets(sh, monkeypatch, failure):
+    import homeassistant.helpers.aiohttp_client as ac
+
+    class Request:
+        async def __aenter__(self):
+            return types.SimpleNamespace(status=503)
+
+        async def __aexit__(self, *args):
+            return False
+
+    def get(url, **kwargs):
+        assert "secret" in url  # Only the diagnostic should be redacted.
+        if failure == "client":
+            raise RuntimeError(f"could not connect to {url}")
+        return Request()
+
+    monkeypatch.setitem(sys.modules, "aiohttp", types.SimpleNamespace(ClientTimeout=lambda **kw: None))
+    monkeypatch.setattr(ac, "async_get_clientsession", lambda _: types.SimpleNamespace(get=get))
+    ok, detail = await sh._ping_ollama(None, "https://user:secret@local.test:1234/private?key=secret")
+    assert not ok and "secret" not in detail and "private" not in detail
+    assert ("503" if failure == "http" else "RuntimeError") in detail
 
 
 async def test_llm_ollama_blank_base_recent_use_is_ok(sh):
