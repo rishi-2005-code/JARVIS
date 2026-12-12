@@ -61,6 +61,9 @@ _collection = None
 _fts_ok = False
 _initialized = False
 _INGEST_LOCK = threading.RLock()
+# In-flight Ollama requests live only in this process. Keep the last successful
+# revision under the same lock as ingest/delete, never across a network await.
+_INDEXED_REVISION: dict[str, str] = {}
 
 
 # ── init (mirrors memory.py) ─────────────────────────────────────────────────
@@ -235,12 +238,23 @@ def delete_source(filename: str) -> dict:
         except OSError as exc:
             return {"ok": False, "filename": filename, "error": f"file remove failed: {exc}"}
         try:
+            _INDEXED_REVISION.pop(filename, None)
             _purge_index(filename, path)
         except Exception as exc:
             _LOGGER.warning("doc index cleanup failed: %s", exc)
             return {"ok": False, "filename": filename,
                     "error": "File removed. Retry deletion to finish index cleanup."}
     return {"ok": True, "filename": filename}
+
+
+def _discard_changed_vectors(conn, source: str, chunks: list[str]) -> None:
+    """Keep unchanged vectors during outages, never return superseded text."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_vectors'").fetchone():
+        return
+    rows = conn.execute("SELECT chunk, content FROM doc_vectors WHERE source = ?", (source,))
+    if any(not isinstance(i, int) or not 0 <= i < len(chunks) or chunks[i] != content
+           for i, content in rows):
+        conn.execute("DELETE FROM doc_vectors WHERE source = ?", (source,))
 
 
 def ingest_file(path: str) -> dict:
@@ -277,6 +291,10 @@ def ingest_file(path: str) -> dict:
                                for i in range(len(chunks))],
                     ids=[_doc_id(source, i, c) for i, c in enumerate(chunks)],
                 )
+                if Path(_DB_PATH).is_file():
+                    with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+                        _discard_changed_vectors(conn, source, chunks)
+                _INDEXED_REVISION[source] = ingested
                 return {"source": source, "chunks": len(chunks), "ok": True,
                         "chunk_texts": chunks, "ingested": ingested}
             except Exception as exc:
@@ -293,6 +311,8 @@ def ingest_file(path: str) -> dict:
                         "VALUES (?, ?, ?, ?)",
                         ((c, source, str(i), ingested) for i, c in enumerate(chunks)),
                     )
+                    _discard_changed_vectors(conn, source, chunks)
+                _INDEXED_REVISION[source] = ingested
                 return {"source": source, "chunks": len(chunks), "ok": True,
                         "chunk_texts": chunks, "ingested": ingested}
             except Exception as exc:
@@ -303,6 +323,30 @@ def ingest_file(path: str) -> dict:
                 "error": "no vector or FTS store available"}
 
 
+def _store_current_vectors(source, ingested, model, chunks, vectors) -> int:
+    from . import embeddings
+    with _INGEST_LOCK:
+        if (_INDEXED_REVISION.get(source) != ingested or not embeddings.is_enabled()
+                or embeddings._model() != model):
+            return 0
+        return embeddings.store_vectors(source, chunks, vectors, ingested, model=model)
+
+
+async def _embed_revision(hass, res, chunks) -> int | None:
+    """Return a count, zero for a superseded/failed write, or None when offline."""
+    from . import embeddings
+    model = embeddings._model()
+    try:
+        vectors = await embeddings.embed_texts(hass, chunks)
+        if vectors is None:
+            return None
+        return await _run_blocking(hass, _store_current_vectors, res["source"],
+                                   res["ingested"], model, chunks, vectors)
+    except Exception as exc:
+        _LOGGER.debug("document embedding unavailable: %s", type(exc).__name__)
+        return None
+
+
 async def ingest_directory_async(hass, directory: str | None = None) -> dict:
     """Ingest the documents folder, adding Ollama-embedded vectors when semantic
     search is enabled (v6.57.0). Always does keyword (FTS) ingest; layers vector
@@ -310,7 +354,7 @@ async def ingest_directory_async(hass, directory: str | None = None) -> dict:
     Ollama is unreachable."""
     from . import embeddings
     semantic = embeddings.is_enabled()
-    base = await hass.async_add_executor_job(ingest_directory, directory, semantic)
+    base = await _run_blocking(hass, ingest_directory, directory, semantic)
     # The result goes to both the panel and the conversation tool. Keep raw
     # document text private to the indexing job, even on an early return.
     pending = [(res, res.pop("chunk_texts")) for res in base.get("files", [])
@@ -319,21 +363,21 @@ async def ingest_directory_async(hass, directory: str | None = None) -> dict:
         base["semantic"] = False
         return base
 
-    await hass.async_add_executor_job(embeddings.init_store)
+    if not await _run_blocking(hass, embeddings.init_store):
+        base.update(semantic=False, semantic_error="Vector store unavailable. Keyword index retained.")
+        return base
     embedded_files = 0
     embedded_chunks = 0
     semantic_error = None
     for res, chunks in pending:
-        source = res["source"]
-        vecs = await embeddings.embed_texts(hass, chunks)
-        if vecs is None:
+        stored = await _embed_revision(hass, res, chunks)
+        if stored is None:
             semantic_error = ("Ollama embeddings unavailable — pull the embed "
                               "model and check the host; keyword search is active")
             break
-        stored = await hass.async_add_executor_job(
-            embeddings.store_vectors, source, chunks, vecs,
-            res.get("ingested", ""))
-        if stored:
+        if not stored:
+            semantic_error = "Some vector updates failed or were superseded."
+        else:
             embedded_files += 1
             embedded_chunks += stored
 
@@ -427,32 +471,10 @@ def _publish_document(name: str, stream) -> dict:
 async def save_and_ingest_upload(hass, filename: str, b64_content: str) -> dict:
     """Save an uploaded file then ingest it (semantic-aware). Returns the save
     result merged with per-file ingest outcome. Never raises."""
-    saved = await hass.async_add_executor_job(
-        save_uploaded_file, filename, b64_content)
+    saved = await _run_blocking(hass, save_uploaded_file, filename, b64_content)
     if not saved.get("ok"):
         return saved
-    # ingest just this file (FTS), then embed if semantic is on
-    res = await hass.async_add_executor_job(ingest_file, saved["path"])
-    out = {"ok": bool(res.get("ok")), "filename": saved["filename"],
-           "chunks": res.get("chunks", 0)}
-    if not res.get("ok"):
-        out["error"] = res.get("error")
-        return out
-    try:
-        from . import embeddings
-        if embeddings.is_enabled() and res.get("chunk_texts"):
-            await hass.async_add_executor_job(embeddings.init_store)
-            vecs = await embeddings.embed_texts(hass, res["chunk_texts"])
-            if vecs is not None:
-                n = await hass.async_add_executor_job(
-                    embeddings.store_vectors, saved["filename"],
-                    res["chunk_texts"], vecs, res.get("ingested", ""))
-                out["embedded"] = n
-            else:
-                out["semantic_note"] = "saved & indexed; Ollama embedding unavailable"
-    except Exception:
-        pass
-    return out
+    return await save_and_ingest_upload_from_path(hass, saved["path"])
 
 
 def _watch_folders() -> list[str]:
@@ -616,23 +638,20 @@ def _copy_into_docs(src_path: str) -> dict:
 
 async def save_and_ingest_upload_from_path(hass, path: str) -> dict:
     """Ingest an already-placed file (used by watch-folder copy). Semantic-aware."""
-    res = await hass.async_add_executor_job(ingest_file, path)
+    res = await _run_blocking(hass, ingest_file, path)
     out = {"ok": bool(res.get("ok")), "filename": os.path.basename(path),
            "chunks": res.get("chunks", 0)}
     if not res.get("ok"):
         out["error"] = res.get("error")
         return out
-    try:
-        from . import embeddings
-        if embeddings.is_enabled() and res.get("chunk_texts"):
-            await hass.async_add_executor_job(embeddings.init_store)
-            vecs = await embeddings.embed_texts(hass, res["chunk_texts"])
-            if vecs is not None:
-                await hass.async_add_executor_job(
-                    embeddings.store_vectors, out["filename"],
-                    res["chunk_texts"], vecs, res.get("ingested", ""))
-    except Exception:
-        pass
+    from . import embeddings
+    if embeddings.is_enabled() and res.get("chunk_texts"):
+        ready = await _run_blocking(hass, embeddings.init_store)
+        count = await _embed_revision(hass, res, res["chunk_texts"]) if ready else None
+        if count:
+            out["embedded"] = count
+        else:
+            out["semantic_note"] = "Vector update unavailable or superseded."
     return out
 
 

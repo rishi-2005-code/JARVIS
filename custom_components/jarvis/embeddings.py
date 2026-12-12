@@ -147,7 +147,7 @@ def forget_source(source: str) -> None:
 
 
 def store_vectors(source: str, chunks: list[str], vectors: list[list[float]],
-                  ingested: str) -> int:
+                  ingested: str, *, model: str | None = None) -> int:
     """Replace all vectors for a source in a single transaction."""
     if (not chunks or not vectors or len(chunks) != len(vectors)
             or not _valid_vector(vectors[0])):
@@ -155,7 +155,7 @@ def store_vectors(source: str, chunks: list[str], vectors: list[list[float]],
     dim = len(vectors[0])
     if any(not _valid_vector(v, dim) for v in vectors[1:]):
         return 0
-    model = _model()
+    model = model or _model()
     try:
         with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
             conn.execute("DELETE FROM doc_vectors WHERE source = ?", (source,))

@@ -456,3 +456,60 @@ async def test_ingest_summary_does_not_return_document_bodies(
     assert "sensitive" not in json.dumps(summary)
     assert "chunk_texts" not in json.dumps(fts_docs.ingest_directory())
     assert fts_docs.search_documents("receipt")
+
+
+@pytest.fixture
+def local_vectors(fts_docs, load, monkeypatch):
+    emb = load("embeddings")
+    monkeypatch.setattr(emb, "_DB_PATH", fts_docs._DB_PATH)
+    monkeypatch.setattr(emb, "is_enabled", lambda: True)
+    monkeypatch.setattr(fts_docs, "_INDEXED_REVISION", {})
+    assert emb.init_store()
+    return emb
+
+
+@pytest.mark.parametrize("operation", ["delete", "replace", "switch_model"])
+async def test_late_embedding_cannot_restore_old_text(
+        fts_docs, local_vectors, fake_hass, tmp_path, monkeypatch, operation):
+    path = tmp_path / "receipt.txt"
+    path.write_text("first")
+    actions = []
+
+    async def delayed(hass, texts):
+        if operation == "delete":
+            actions.append(fts_docs.delete_source(path.name)["ok"])
+        elif operation == "replace":
+            path.write_text("second")
+            actions.append(fts_docs.ingest_file(str(path))["ok"])
+        else:
+            monkeypatch.setattr(local_vectors, "_model", lambda: "different")
+            actions.append(True)
+        return [[1.0]]
+
+    monkeypatch.setattr(local_vectors, "embed_texts", delayed)
+    result = await fts_docs.save_and_ingest_upload_from_path(fake_hass, str(path))
+    assert actions == [True] and "semantic_note" in result
+    assert local_vectors.vector_count() == 0
+    if operation == "replace":
+        assert fts_docs.search_documents("second")
+
+
+async def test_offline_rescan_keeps_only_unchanged_embeddings(
+        fts_docs, local_vectors, fake_hass, tmp_path, monkeypatch):
+    async def online(hass, chunks):
+        return [[1, 0] for _ in chunks]
+
+    monkeypatch.setattr(local_vectors, "embed_texts", online)
+    for name in ("one.txt", "two.txt"):
+        result = await fts_docs.save_and_ingest_upload(fake_hass, name, _b64.b64encode(b"original"))
+        assert result["embedded"] == 1
+    (tmp_path / "one.txt").write_text("new wording")
+
+    async def offline(*args):
+        raise TimeoutError
+
+    monkeypatch.setattr(local_vectors, "embed_texts", offline)
+    result = await fts_docs.ingest_directory_async(fake_hass)
+    assert not result["semantic"] and result["semantic_error"]
+    assert [h["source"] for h in local_vectors.search_vectors([1, 0])] == ["two.txt"]
+    assert fts_docs.search_documents("wording")[0]["source"] == "one.txt"
