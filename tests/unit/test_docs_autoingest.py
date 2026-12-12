@@ -103,3 +103,41 @@ def test_stat_failure_does_not_abort_folder_scan(docs, monkeypatch):
     candidates = docs._watch_candidates([str(docs._docs_dir)], {})
 
     assert [path for path, _ in candidates] == [str(docs._docs_dir / "kept.txt")]
+
+
+async def test_quick_rewrites_and_preserved_timestamps(docs):
+    import os
+    path = _write(docs._docs_dir, "fast.txt", "alpha")
+    before = path.stat().st_mtime
+    await docs.auto_ingest_new(None)
+    path.write_text("bravo")
+    os.utime(path, (before + 0.2, before + 0.2))
+    assert (await docs.auto_ingest_new(None))["new_files"] == 1
+    path.write_text("longer")
+    os.utime(path, (before + 0.2, before + 0.2))
+    assert (await docs.auto_ingest_new(None))["new_files"] == 1
+
+
+async def test_upgrades_legacy_watch_history_without_replaying_it(docs):
+    path = _write(docs._docs_dir, "old.txt")
+    with sqlite3.connect(docs._DB_PATH) as conn:
+        conn.execute("CREATE TABLE document_watch_seen (path TEXT PRIMARY KEY, mtime REAL, ingested TEXT)")
+        conn.execute("INSERT INTO document_watch_seen VALUES (?, ?, 'then')",
+                     (str(path), path.stat().st_mtime))
+    conn.close()
+    assert (await docs.auto_ingest_new(None))["new_files"] == 0
+    path.write_text("revised")
+    import os
+    os.utime(path, (0, 0))
+    assert (await docs.auto_ingest_new(None))["new_files"] == 1
+    assert docs._watch_seen()[str(path)] == (0, len("revised"))
+
+
+async def test_watch_copy_is_not_reingested_by_next_library_scan(docs, tmp_path, monkeypatch):
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    _write(incoming, "receipt.md")
+    monkeypatch.setattr(docs, "_watch_folders", lambda: [str(incoming), str(incoming) + "/"])
+    assert (await docs.scan_watch_folders(None))["new_files"] == 1
+    assert (await docs.auto_ingest_new(None))["new_files"] == 0
+    assert len(docs._ingest_calls) == 1

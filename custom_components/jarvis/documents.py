@@ -33,6 +33,7 @@ import io
 import logging
 import os
 import re
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -41,6 +42,7 @@ from pathlib import Path
 from typing import Optional
 
 from .paths import config_path_str
+from .sqlite_utils import ClosingConnection
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -489,57 +491,56 @@ def _cfg(key: str, default):
         return default
 
 
-def _watch_seen() -> dict[str, float]:
-    import sqlite3
+def _watch_seen() -> dict[str, tuple[float, int | None]]:
+    """Retain pre-upgrade mtime entries, recording byte lengths from now on."""
     try:
-        conn = sqlite3.connect(_DB_PATH)
-        conn.execute("CREATE TABLE IF NOT EXISTS document_watch_seen ("
-                     "path TEXT PRIMARY KEY, mtime REAL, ingested TEXT)")
-        conn.commit()
-        seen = {row[0]: row[1] for row in
-                conn.execute("SELECT path, mtime FROM document_watch_seen")}
-        conn.close()
-        return seen
-    except Exception:
+        with _INGEST_LOCK, sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS document_watch_seen ("
+                         "path TEXT PRIMARY KEY, mtime REAL, ingested TEXT, size INTEGER)")
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(document_watch_seen)")}
+            if "size" not in columns:
+                conn.execute("ALTER TABLE document_watch_seen ADD COLUMN size INTEGER")
+            return {path: (mtime, size) for path, mtime, size in
+                    conn.execute("SELECT path, mtime, size FROM document_watch_seen")}
+    except sqlite3.Error as exc:
+        _LOGGER.debug("watch history unavailable: %s", exc)
         return {}
 
 
-def _watch_candidates(folders: list[str], seen: dict[str, float]) -> list[tuple[str, float]]:
+def _watch_candidates(folders: list[str], seen: dict) -> list[tuple[str, tuple[float, int]]]:
     candidates = []
-    for folder in folders:
+    for directory in dict.fromkeys(Path(folder) for folder in folders):
         try:
-            directory = Path(folder)
             if not directory.is_dir():
                 continue
             for path in sorted(directory.iterdir()):
                 try:
                     if path.is_symlink() or not path.is_file() or path.suffix.lower() not in _SUPPORTED:
                         continue
-                    stat = path.stat()
+                    info = path.stat()
                 except OSError:
                     continue
-                if stat.st_size > _MAX_FILE_MB * 1_000_000:
+                if info.st_size > _MAX_FILE_MB * 1_000_000:
                     continue
                 key = str(path)
-                if key in seen and abs(seen[key] - stat.st_mtime) < 1.0:
+                revision = (info.st_mtime, info.st_size)
+                if seen.get(key) in (revision, (info.st_mtime, None)):
                     continue
-                candidates.append((key, stat.st_mtime))
+                candidates.append((key, revision))
         except Exception as exc:
-            _LOGGER.debug("watch scan of %s failed: %s", folder, exc)
+            _LOGGER.debug("watch scan of %s failed: %s", directory, exc)
     return candidates
 
 
-def _mark_watch_seen(path: str, mtime: float) -> None:
-    import sqlite3
+def _mark_watch_seen(path: str, revision: tuple[float, int]) -> None:
+    mtime, size = revision
     try:
-        conn = sqlite3.connect(_DB_PATH)
-        conn.execute("INSERT OR REPLACE INTO document_watch_seen "
-                     "(path, mtime, ingested) VALUES (?, ?, ?)",
-                     (path, mtime, datetime.now(timezone.utc).replace(tzinfo=None).isoformat()))
-        conn.commit()
-        conn.close()
-    except Exception:
-        pass
+        with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+            conn.execute("INSERT OR REPLACE INTO document_watch_seen "
+                         "(path, mtime, size, ingested) VALUES (?, ?, ?, ?)",
+                         (path, mtime, size, datetime.now(timezone.utc).isoformat()))
+    except sqlite3.Error as exc:
+        _LOGGER.debug("watch history update failed: %s", exc)
 
 
 async def _run_blocking(hass, func, *args):
@@ -565,12 +566,12 @@ async def auto_ingest_new(hass) -> dict:
         return {"ok": True, "new_files": 0, "note": "docs dir absent"}
 
     results = []
-    for key, mtime in candidates:
+    for key, revision in candidates:
         try:
             res = await save_and_ingest_upload_from_path(hass, key)
             results.append({"source": os.path.basename(key), **res})
             if res.get("ok"):
-                await _run_blocking(hass, _mark_watch_seen, key, mtime)
+                await _run_blocking(hass, _mark_watch_seen, key, revision)
         except Exception as exc:
             _LOGGER.debug("auto-ingest of %s failed: %s", key, exc)
 
@@ -591,15 +592,18 @@ async def scan_watch_folders(hass) -> dict:
     candidates = await _run_blocking(hass, _watch_candidates, folders, seen)
 
     new_results = []
-    for key, mtime in candidates:
+    for key, revision in candidates:
         try:
             copied = await _run_blocking(hass, _copy_into_docs, key)
             if not copied.get("ok"):
                 continue
+            info = await _run_blocking(hass, Path(copied["path"]).stat)
             res = await save_and_ingest_upload_from_path(hass, copied["path"])
             new_results.append({"source": os.path.basename(key), **res})
             if res.get("ok"):
-                await _run_blocking(hass, _mark_watch_seen, key, mtime)
+                await _run_blocking(hass, _mark_watch_seen, key, revision)
+                await _run_blocking(hass, _mark_watch_seen, copied["path"],
+                                    (info.st_mtime, info.st_size))
         except Exception as exc:
             _LOGGER.debug("watch scan of %s failed: %s", key, exc)
 
