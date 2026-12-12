@@ -433,3 +433,26 @@ async def test_result_limits_apply_before_retrieval(fts_docs, fake_hass, tmp_pat
     for k in (-1, 0, "all", None, True):
         assert not fts_docs.search_documents("voltage", k)
         assert not await fts_docs.search_documents_async(fake_hass, "voltage", k)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_ingest_summary_does_not_return_document_bodies(
+        fts_docs, fake_hass, tmp_path, monkeypatch, load, enabled):
+    for name in ("one.txt", "two.txt"):
+        (tmp_path / name).write_text("sensitive receipt details")
+    emb = load("embeddings")
+    monkeypatch.setattr(emb, "_DB_PATH", fts_docs._DB_PATH)
+    monkeypatch.setattr(emb, "is_enabled", lambda: enabled)
+    seen = []
+
+    async def unavailable(hass, chunks):
+        seen.extend(chunks)
+        return None
+
+    monkeypatch.setattr(emb, "embed_texts", unavailable)
+    summary = await fts_docs.ingest_directory_async(fake_hass)
+    assert summary["files_ingested"] == 2 and summary["total_chunks"] == 2
+    assert bool(seen) == enabled and not summary["semantic"]
+    assert "sensitive" not in json.dumps(summary)
+    assert "chunk_texts" not in json.dumps(fts_docs.ingest_directory())
+    assert fts_docs.search_documents("receipt")

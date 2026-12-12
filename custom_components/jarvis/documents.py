@@ -303,14 +303,19 @@ def ingest_file(path: str) -> dict:
                 "error": "no vector or FTS store available"}
 
 
-async def ingest_directory_async(hass, directory: str = DOCS_DIR) -> dict:
+async def ingest_directory_async(hass, directory: str | None = None) -> dict:
     """Ingest the documents folder, adding Ollama-embedded vectors when semantic
     search is enabled (v6.57.0). Always does keyword (FTS) ingest; layers vector
     embeddings on top when available. Falls back silently to keyword-only if
     Ollama is unreachable."""
     from . import embeddings
-    base = await hass.async_add_executor_job(ingest_directory, directory)
-    if not base.get("ok") or not embeddings.is_enabled():
+    semantic = embeddings.is_enabled()
+    base = await hass.async_add_executor_job(ingest_directory, directory, semantic)
+    # The result goes to both the panel and the conversation tool. Keep raw
+    # document text private to the indexing job, even on an early return.
+    pending = [(res, res.pop("chunk_texts")) for res in base.get("files", [])
+               if "chunk_texts" in res]
+    if not base.get("ok") or not semantic:
         base["semantic"] = False
         return base
 
@@ -318,11 +323,8 @@ async def ingest_directory_async(hass, directory: str = DOCS_DIR) -> dict:
     embedded_files = 0
     embedded_chunks = 0
     semantic_error = None
-    for res in base.get("files", []):
-        if not res.get("ok") or not res.get("chunk_texts"):
-            continue
+    for res, chunks in pending:
         source = res["source"]
-        chunks = res["chunk_texts"]
         vecs = await embeddings.embed_texts(hass, chunks)
         if vecs is None:
             semantic_error = ("Ollama embeddings unavailable — pull the embed "
@@ -338,12 +340,6 @@ async def ingest_directory_async(hass, directory: str = DOCS_DIR) -> dict:
 
     base["semantic"] = embedded_files > 0
     base["embedded_files"] = embedded_files
-    base["embedded_chunks"] = embedded_chunks
-    if semantic_error:
-        base["semantic_error"] = semantic_error
-    return base
-
-
     base["embedded_chunks"] = embedded_chunks
     if semantic_error:
         base["semantic_error"] = semantic_error
@@ -670,11 +666,12 @@ async def search_documents_async(hass, query: str, k: int = 4) -> list[dict]:
     return hits
 
 
-def ingest_directory(directory: str = DOCS_DIR) -> dict:
+def ingest_directory(directory: str | None = None, include_chunks: bool = False) -> dict:
     """Ingest every supported file in the documents directory. Returns a
     summary with per-file results. Creates the directory if missing."""
     with _INGEST_LOCK:
         _ensure_init()
+        directory = directory or DOCS_DIR
         d = Path(directory)
         try:
             d.mkdir(parents=True, exist_ok=True)
@@ -695,6 +692,8 @@ def ingest_directory(directory: str = DOCS_DIR) -> dict:
             except Exception:
                 pass
             res = ingest_file(str(f))
+            if not include_chunks:
+                res.pop("chunk_texts", None)
             results.append(res)
             total_chunks += res.get("chunks", 0)
 
