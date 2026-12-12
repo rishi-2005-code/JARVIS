@@ -88,14 +88,11 @@ def _init_chroma() -> bool:
 def _init_fts() -> bool:
     global _fts_ok
     try:
-        import sqlite3
-        conn = sqlite3.connect(_DB_PATH)
-        conn.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS document_fts "
-            "USING fts5(content, source, chunk_id, ingested)"
-        )
-        conn.commit()
-        conn.close()
+        with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+            conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS document_fts "
+                "USING fts5(content, source, chunk_id, ingested)"
+            )
         _fts_ok = True
         _LOGGER.info("JARVIS documents: FTS5 fallback ready")
         return True
@@ -108,9 +105,10 @@ def _ensure_init() -> None:
     global _initialized
     if _initialized:
         return
-    if not _init_chroma():
-        _init_fts()
-    _initialized = True
+    with _INGEST_LOCK:
+        if not _initialized:
+            # A transient failure (e.g. busy database at startup) can be retried.
+            _initialized = _init_chroma() or _init_fts()
 
 
 # ── PDF text extraction (graceful across libs / none) ────────────────────────
@@ -216,11 +214,8 @@ def _forget_source(source: str) -> None:
             _LOGGER.debug("doc forget (chroma) failed: %s", exc)
     if _fts_ok:
         try:
-            import sqlite3
-            conn = sqlite3.connect(_DB_PATH)
-            conn.execute("DELETE FROM document_fts WHERE source = ?", (source,))
-            conn.commit()
-            conn.close()
+            with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+                conn.execute("DELETE FROM document_fts WHERE source = ?", (source,))
         except Exception as exc:
             _LOGGER.debug("doc forget (fts) failed: %s", exc)
 
@@ -273,11 +268,11 @@ def ingest_file(path: str) -> dict:
             return {"source": source, "chunks": 0, "ok": False,
                     "error": "no extractable text (scanned image PDF?)"}
 
-        _forget_source(source)
         ingested = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
         if _chroma_ok and _collection is not None:
             try:
+                _collection.delete(where={"source": source})
                 _collection.add(
                     documents=chunks,
                     metadatas=[{"source": source, "chunk": i, "ingested": ingested}
@@ -291,15 +286,15 @@ def ingest_file(path: str) -> dict:
 
         if _fts_ok:
             try:
-                import sqlite3
-                conn = sqlite3.connect(_DB_PATH)
-                conn.executemany(
-                    "INSERT INTO document_fts (content, source, chunk_id, ingested) "
-                    "VALUES (?, ?, ?, ?)",
-                    [(c, source, str(i), ingested) for i, c in enumerate(chunks)],
-                )
-                conn.commit()
-                conn.close()
+                with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+                    # Readers see the previous revision until the whole replacement
+                    # commits. A failed insert also rolls back the preceding delete.
+                    conn.execute("DELETE FROM document_fts WHERE source = ?", (source,))
+                    conn.executemany(
+                        "INSERT INTO document_fts (content, source, chunk_id, ingested) "
+                        "VALUES (?, ?, ?, ?)",
+                        ((c, source, str(i), ingested) for i, c in enumerate(chunks)),
+                    )
                 return {"source": source, "chunks": len(chunks), "ok": True,
                         "chunk_texts": chunks, "ingested": ingested}
             except Exception as exc:
@@ -775,13 +770,11 @@ def library_status() -> dict:
             _LOGGER.debug("doc status (chroma) failed: %s", exc)
     elif _fts_ok:
         try:
-            import sqlite3
-            conn = sqlite3.connect(_DB_PATH)
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                "SELECT source, COUNT(*) n FROM document_fts GROUP BY source"
-            ).fetchall()
-            conn.close()
+            with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT source, COUNT(*) n FROM document_fts GROUP BY source ORDER BY source"
+                ).fetchall()
             info["chunk_count"] = sum(r["n"] for r in rows)
             info["sources"] = [{"source": r["source"], "chunks": r["n"]} for r in rows]
         except Exception as exc:

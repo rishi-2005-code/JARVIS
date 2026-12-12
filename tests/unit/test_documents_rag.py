@@ -345,3 +345,39 @@ def test_failed_publication_keeps_old_file_and_cleans_temp(docs, tmp_path, monke
     assert not result["ok"] and "read-only" in result["error"]
     assert list(directory.iterdir()) == [target]
     assert target.read_text() == "old"
+
+
+@pytest.fixture
+def fts_docs(docs, tmp_path, monkeypatch):
+    monkeypatch.setattr(docs, "DOCS_DIR", str(tmp_path))
+    monkeypatch.setattr(docs, "_DB_PATH", str(tmp_path / "jarvis.db"))
+    monkeypatch.setattr(docs, "_initialized", False)
+    monkeypatch.setattr(docs, "_chroma_ok", False)
+    monkeypatch.setattr(docs, "_init_chroma", lambda: False)
+    monkeypatch.setattr(docs, "_fts_ok", False)
+    docs._ensure_init()
+    assert docs._fts_ok
+    return docs
+
+
+def test_failed_reindex_rolls_back_every_chunk(fts_docs, tmp_path, monkeypatch):
+    path = tmp_path / "pump.txt"
+    path.write_text("original impeller")
+    assert fts_docs.ingest_file(str(path))["ok"]
+    path.write_text("replacement")
+    # SQLite cannot encode the second chunk. The first insert has already run.
+    monkeypatch.setattr(fts_docs, "chunk_text", lambda _: ["replacement", "\ud800"])
+    assert not fts_docs.ingest_file(str(path))["ok"]
+    assert fts_docs.search_documents("original")[0]["text"] == "original impeller"
+    assert not fts_docs.search_documents("replacement")
+    assert fts_docs.library_status()["chunk_count"] == 1
+
+
+def test_initialization_retries_when_storage_recovers(docs, monkeypatch, tmp_path):
+    monkeypatch.setattr(docs, "_initialized", False)
+    monkeypatch.setattr(docs, "_init_chroma", lambda: False)
+    monkeypatch.setattr(docs, "_fts_ok", False)
+    monkeypatch.setattr(docs, "_DB_PATH", str(tmp_path / "sub" / "index.db"))
+    assert not docs.library_status()["fts"]
+    (tmp_path / "sub").mkdir()
+    assert docs.library_status()["fts"]
