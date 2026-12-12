@@ -330,7 +330,6 @@ async def ingest_directory_async(hass, directory: str | None = None) -> dict:
             semantic_error = ("Ollama embeddings unavailable — pull the embed "
                               "model and check the host; keyword search is active")
             break
-        await hass.async_add_executor_job(embeddings.forget_source, source)
         stored = await hass.async_add_executor_job(
             embeddings.store_vectors, source, chunks, vecs,
             res.get("ingested", ""))
@@ -445,9 +444,6 @@ async def save_and_ingest_upload(hass, filename: str, b64_content: str) -> dict:
             await hass.async_add_executor_job(embeddings.init_store)
             vecs = await embeddings.embed_texts(hass, res["chunk_texts"])
             if vecs is not None:
-                await hass.async_add_executor_job(
-                    embeddings.forget_source, saved["filename"]
-                )
                 n = await hass.async_add_executor_job(
                     embeddings.store_vectors, saved["filename"],
                     res["chunk_texts"], vecs, res.get("ingested", ""))
@@ -632,9 +628,6 @@ async def save_and_ingest_upload_from_path(hass, path: str) -> dict:
             await hass.async_add_executor_job(embeddings.init_store)
             vecs = await embeddings.embed_texts(hass, res["chunk_texts"])
             if vecs is not None:
-                await hass.async_add_executor_job(
-                    embeddings.forget_source, out["filename"]
-                )
                 await hass.async_add_executor_job(
                     embeddings.store_vectors, out["filename"],
                     res["chunk_texts"], vecs, res.get("ingested", ""))

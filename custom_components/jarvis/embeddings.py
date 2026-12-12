@@ -28,6 +28,7 @@ import struct
 from typing import Optional
 
 from .paths import config_path_str
+from .sqlite_utils import ClosingConnection
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -115,23 +116,21 @@ def _valid_vector(vector, dim: int | None = None) -> bool:
 def init_store() -> bool:
     """Create the vector table if absent. Returns True on success."""
     try:
-        conn = sqlite3.connect(_DB_PATH)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS doc_vectors ("
-            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "  source TEXT NOT NULL,"
-            "  chunk INTEGER NOT NULL,"
-            "  content TEXT NOT NULL,"
-            "  dim INTEGER NOT NULL,"
-            "  vec BLOB NOT NULL,"
-            "  model TEXT NOT NULL,"
-            "  ingested TEXT NOT NULL"
-            ")"
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_vectors_source "
-                     "ON doc_vectors(source)")
-        conn.commit()
-        conn.close()
+        with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS doc_vectors ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  source TEXT NOT NULL,"
+                "  chunk INTEGER NOT NULL,"
+                "  content TEXT NOT NULL,"
+                "  dim INTEGER NOT NULL,"
+                "  vec BLOB NOT NULL,"
+                "  model TEXT NOT NULL,"
+                "  ingested TEXT NOT NULL"
+                ")"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_vectors_source "
+                         "ON doc_vectors(source)")
         return True
     except Exception as exc:
         _LOGGER.warning("doc_vectors init failed: %s", exc)
@@ -140,31 +139,31 @@ def init_store() -> bool:
 
 def forget_source(source: str) -> None:
     try:
-        conn = sqlite3.connect(_DB_PATH)
-        conn.execute("DELETE FROM doc_vectors WHERE source = ?", (source,))
-        conn.commit()
-        conn.close()
+        with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+            conn.execute("DELETE FROM doc_vectors WHERE source = ?", (source,))
     except Exception as exc:
         _LOGGER.debug("doc_vectors forget failed: %s", exc)
 
 
 def store_vectors(source: str, chunks: list[str], vectors: list[list[float]],
                   ingested: str) -> int:
-    """Persist chunk vectors for a source. Returns count stored."""
-    if not chunks or not vectors or len(chunks) != len(vectors):
+    """Replace all vectors for a source in a single transaction."""
+    if (not chunks or not vectors or len(chunks) != len(vectors)
+            or not _valid_vector(vectors[0])):
+        return 0
+    dim = len(vectors[0])
+    if any(not _valid_vector(v, dim) for v in vectors[1:]):
         return 0
     model = _model()
     try:
-        conn = sqlite3.connect(_DB_PATH)
-        conn.executemany(
-            "INSERT INTO doc_vectors (source, chunk, content, dim, vec, model, "
-            "ingested) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [(source, i, chunks[i], len(vectors[i]), _pack(vectors[i]), model,
-              ingested) for i in range(len(chunks))],
-        )
-        conn.commit()
-        n = conn.total_changes
-        conn.close()
+        with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+            conn.execute("DELETE FROM doc_vectors WHERE source = ?", (source,))
+            conn.executemany(
+                "INSERT INTO doc_vectors (source, chunk, content, dim, vec, model, "
+                "ingested) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ((source, i, text, dim, _pack(vector), model, ingested)
+                 for i, (text, vector) in enumerate(zip(chunks, vectors))),
+            )
         return len(chunks)
     except Exception as exc:
         _LOGGER.debug("doc_vectors store failed: %s", exc)
@@ -173,10 +172,8 @@ def store_vectors(source: str, chunks: list[str], vectors: list[list[float]],
 
 def vector_count() -> int:
     try:
-        conn = sqlite3.connect(_DB_PATH)
-        n = conn.execute("SELECT COUNT(*) FROM doc_vectors").fetchone()[0]
-        conn.close()
-        return int(n)
+        with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+            return conn.execute("SELECT COUNT(*) FROM doc_vectors").fetchone()[0]
     except Exception:
         return 0
 

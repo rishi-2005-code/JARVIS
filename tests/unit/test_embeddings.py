@@ -323,3 +323,22 @@ async def test_mixed_dimensions_fail_within_and_across_batches(emb, fake_hass, m
     monkeypatch.setattr(emb, "_embed_batch", batch)
     assert await emb.embed_texts(fake_hass, ["a", "ab"]) is None
     assert "inconsistent" in emb._EMBED_LAST_ERROR[0]
+
+
+def test_shorter_vector_replacement_removes_stale_tail_without_duplicates(emb):
+    assert emb.init_store()
+    assert emb.store_vectors("pump", ["x", "y"], [[1], [2]], "before") == 2
+    assert emb.store_vectors("oven", ["other"], [[1]], "stable") == 1
+    for _ in range(2):
+        assert emb.store_vectors("pump", ["new"], [[1]], "after") == 1
+    assert emb.vector_count() == 2
+    assert {hit["text"] for hit in emb.search_vectors([1])} == {"other", "new"}
+
+
+def test_vector_write_failure_preserves_previous_revision(emb):
+    assert emb.init_store()
+    assert emb.store_vectors("pump", ["old"], [[1]], "before") == 1
+    assert emb.store_vectors("pump", ["new", None], [[1], [1]], "after") == 0
+    assert emb.store_vectors("pump", ["new", "bad"], [[1], [1, 1]], "after") == 0
+    assert emb.vector_count() == 1
+    assert emb.search_vectors([1])[0]["text"] == "old"
