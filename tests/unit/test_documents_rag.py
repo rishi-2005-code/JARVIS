@@ -413,3 +413,23 @@ def test_delete_never_retargets_paths_or_purges_on_unlink_failure(fts_docs, tmp_
     monkeypatch.setattr(fts_docs.Path, "unlink", denied)
     assert not fts_docs.delete_source(path.name)["ok"]
     assert fts_docs.search_documents("preserved")
+
+
+def test_keyword_search_uses_literal_terms_and_excludes_metadata(fts_docs, tmp_path):
+    source = tmp_path / "café_manual.md"
+    source.write_text("reset AND calibrate the VFD-42")
+    assert fts_docs.ingest_file(str(source))["ok"]
+    for query in ("AND", "reset OR missing", "NOT VFD-42", "café", "reset " * 16 + "calibrate"):
+        assert fts_docs.search_documents(query)[0]["source"] == source.name
+    for query in ("0", "***", '"', "___", None):
+        assert not fts_docs.search_documents(query)
+
+
+async def test_result_limits_apply_before_retrieval(fts_docs, fake_hass, tmp_path):
+    source = tmp_path / "bulk.txt"
+    source.write_text("voltage " * 4000)
+    assert fts_docs.ingest_file(str(source))["chunks"] > 20
+    assert len(fts_docs.search_documents("voltage", 1000)) == 20
+    for k in (-1, 0, "all", None, True):
+        assert not fts_docs.search_documents("voltage", k)
+        assert not await fts_docs.search_documents_async(fake_hass, "voltage", k)

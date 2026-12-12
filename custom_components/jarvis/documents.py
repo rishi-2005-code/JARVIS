@@ -650,6 +650,9 @@ async def save_and_ingest_upload_from_path(hass, path: str) -> dict:
 async def search_documents_async(hass, query: str, k: int = 4) -> list[dict]:
     """Retrieve document chunks, preferring Ollama semantic search when enabled,
     falling back to keyword (FTS) otherwise (v6.57.0)."""
+    k = _search_limit(k)
+    if not isinstance(query, str) or not query.strip() or not k:
+        return []
     from . import embeddings
     if embeddings.is_enabled():
         qvec = await embeddings.embed_one(hass, query)
@@ -703,16 +706,37 @@ def ingest_directory(directory: str = DOCS_DIR) -> dict:
 
 # ── retrieval ────────────────────────────────────────────────────────────────
 
+def _search_limit(k: int) -> int:
+    # In SQLite a negative LIMIT means unlimited.
+    return min(20, max(0, k)) if type(k) is int else 0
+
+
+def _keyword_query(query: str) -> str:
+    """Treat user words as data, including FTS operators such as OR and NOT."""
+    words = {}
+    for match in re.finditer(r"[^\W_]+", query):
+        word = match.group()
+        words.setdefault(word.casefold(), word)
+        if len(words) == 16:
+            break
+    if not words:
+        return ""
+    terms = " OR ".join(f'"{word}"' for word in words.values())
+    # Chunk IDs and timestamps are metadata, never evidence for an answer.
+    return "{content source} : (" + terms + ")"
+
+
 def search_documents(query: str, k: int = 4) -> list[dict]:
     """Top-k document chunks for a query.
     Returns [{"text", "source", "chunk", "score"}]. Never raises."""
-    if not query or not query.strip():
+    k = _search_limit(k)
+    if not isinstance(query, str) or not query.strip() or not k:
         return []
     _ensure_init()
 
     if _chroma_ok and _collection is not None:
         try:
-            res = _collection.query(query_texts=[query], n_results=min(k, 20))
+            res = _collection.query(query_texts=[query], n_results=k)
             out = []
             if res and res.get("documents"):
                 docs = res["documents"][0]
@@ -731,16 +755,16 @@ def search_documents(query: str, k: int = 4) -> list[dict]:
 
     if _fts_ok:
         try:
-            import sqlite3
-            conn = sqlite3.connect(_DB_PATH)
-            conn.row_factory = sqlite3.Row
-            terms = " OR ".join(re.findall(r"\w+", query)[:8]) or query
-            rows = conn.execute(
-                "SELECT content, source, chunk_id, rank FROM document_fts "
-                "WHERE document_fts MATCH ? ORDER BY rank LIMIT ?",
-                (terms, k),
-            ).fetchall()
-            conn.close()
+            terms = _keyword_query(query)
+            if not terms:
+                return []
+            with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT content, source, chunk_id FROM document_fts "
+                    "WHERE document_fts MATCH ? ORDER BY rank, rowid LIMIT ?",
+                    (terms, k),
+                ).fetchall()
             return [{"text": r["content"], "source": r["source"],
                      "chunk": r["chunk_id"], "score": None} for r in rows]
         except Exception as exc:
