@@ -337,3 +337,22 @@ def test_capacity_alone_cannot_raise_peak_alert(energy, monkeypatch):
     report = energy.power_status(None, states)
     assert report["meter"] == "" and report["watts"] is None
     assert not report["over_peak"]
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", -500, "0", True, "bad", None])
+def test_invalid_peak_uses_default(energy, monkeypatch, raw):
+    monkeypatch.setattr(energy, "_cfg", _cfg_map(energy, {"energy_peak_watts": raw}))
+    assert energy._peak_threshold() == 8000
+
+
+@pytest.mark.parametrize("watts, margin, message", [
+    ("3200", 4800, "4,800 W below"), ("8250", -250, "250 W above"),
+    ("8000", 0, "at the"), ("-900", 8000, "Exporting"),
+    ("unavailable", None, "No whole-home"),
+])
+def test_peak_margin_uses_grid_import(energy, monkeypatch, watts, margin, message):
+    monkeypatch.setattr(energy, "_cfg", _cfg_map(energy, {"energy_power_sensor": "sensor.grid"}))
+    report = energy.power_status(None, {"sensor.grid": _State(watts)})
+    assert report["peak_margin_watts"] == margin
+    assert report["over_peak"] == (margin is not None and margin <= 0)
+    assert message in report["advice"][0]

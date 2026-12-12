@@ -226,10 +226,14 @@ def effective_agency() -> str:
 
 
 def _peak_threshold() -> float:
+    raw = _cfg("energy_peak_watts", _DEFAULT_PEAK_W)
     try:
-        return float(_cfg("energy_peak_watts", _DEFAULT_PEAK_W) or _DEFAULT_PEAK_W)
-    except (ValueError, TypeError):
+        peak = float(raw)
+    except (ValueError, TypeError, OverflowError):
         return _DEFAULT_PEAK_W
+    if isinstance(raw, bool) or not math.isfinite(peak) or peak < 1:
+        return _DEFAULT_PEAK_W
+    return peak
 
 
 def _never_shed(entity_id: str, name: str) -> bool:
@@ -396,6 +400,9 @@ def power_status(hass, states=None) -> dict:
     exporting = signed is not None and signed < 0
     over = import_watts is not None and import_watts >= peak
     configured = _cfg("energy_power_sensor", None)
+    # This is a margin against the configured import threshold. Export does
+    # not increase that threshold, and a missing meter has no known margin.
+    margin = peak - import_watts if import_watts is not None else None
 
     advice = []
     if signed is None:
@@ -404,20 +411,19 @@ def power_status(hass, states=None) -> dict:
                       "[W] or grid-power sensor) to enable energy management.")
     elif over:
         big = [a for a in running if a["shed_ok"]]
+        excess = f"{-margin:,.0f} W above" if margin < 0 else "at"
+        message = (f"Drawing {import_watts / 1000:.2f} kW, {excess} the "
+                   f"{peak / 1000:.2f} kW peak.")
         if len(big) >= 2:
             names = " + ".join(a["name"] for a in big[:3] if a["name"])
-            advice.append(f"Drawing {import_watts/1000:.1f} kW (over the "
-                          f"{peak/1000:.1f} kW peak) — {names or 'multiple loads'} "
-                          f"running at once. Staggering them would cut the peak.")
-        else:
-            advice.append(f"Drawing {import_watts/1000:.1f} kW, above the "
-                          f"{peak/1000:.1f} kW peak.")
+            message += f" Staggering {names or 'multiple loads'} would cut the peak."
+        advice.append(message)
     elif exporting:
         advice.append(f"Exporting {abs(signed)/1000:.1f} kW to the grid — no "
                       f"consumption concern.")
     else:
-        advice.append(f"Drawing {import_watts/1000:.1f} kW — within the "
-                      f"{peak/1000:.1f} kW comfort range.")
+        advice.append(f"Drawing {import_watts / 1000:.2f} kW, {margin:,.0f} W below "
+                      f"the {peak / 1000:.2f} kW peak.")
 
     return {
         "watts": round(import_watts) if import_watts is not None else None,
@@ -427,6 +433,7 @@ def power_status(hass, states=None) -> dict:
         "configured_meter": str(configured).strip() if configured else "",
         "exporting": exporting,
         "peak_watts": round(peak),
+        "peak_margin_watts": round(margin) if margin is not None else None,
         "over_peak": over,
         "agency": effective_agency(),
         "configured_agency": _configured_agency(),
