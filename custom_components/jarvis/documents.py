@@ -359,9 +359,10 @@ def _safe_filename(name: str) -> Optional[str]:
     base = _re.sub(r"[^A-Za-z0-9._ \-()]", "_", base).strip(". ")
     if not base or base in (".", ".."):
         return None
-    if _os.path.splitext(base)[1].lower() not in _SUPPORTED:
+    stem, suffix = _os.path.splitext(base)
+    if suffix.lower() not in _SUPPORTED:
         return None
-    return base[:180]          # bound length
+    return stem[:180 - len(suffix)] + suffix
 
 
 def save_uploaded_file(filename: str, b64_content: str) -> dict:
@@ -373,12 +374,20 @@ def save_uploaded_file(filename: str, b64_content: str) -> dict:
     if not safe:
         return {"ok": False, "error": "unsupported or unsafe filename "
                                       "(allowed: .pdf, .txt, .md)"}
+    limit = int(_MAX_FILE_MB * 1_000_000)
+    too_large = {"ok": False, "error": f"file exceeds {_MAX_FILE_MB}MB"}
+    if not isinstance(b64_content, (str, bytes)) or not b64_content:
+        return {"ok": False, "error": "missing file content"}
+    # Reject oversized requests before allocating a second copy for decoding.
+    # Padding makes the last four characters ambiguous, so check both lengths.
+    if len(b64_content) > 4 * ((limit + 2) // 3):
+        return too_large
     try:
-        raw = _b64.b64decode(b64_content, validate=False)
-    except Exception:
+        raw = _b64.b64decode(b64_content, validate=True)
+    except ValueError:
         return {"ok": False, "error": "could not decode file content"}
-    if len(raw) > _MAX_FILE_MB * 1_000_000:
-        return {"ok": False, "error": f"file exceeds {_MAX_FILE_MB}MB"}
+    if len(raw) > limit:
+        return too_large
     try:
         d = Path(DOCS_DIR)
         d.mkdir(parents=True, exist_ok=True)

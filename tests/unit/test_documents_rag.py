@@ -286,3 +286,23 @@ async def test_scan_watch_no_folders(docs, fake_hass, monkeypatch):
     monkeypatch.setattr(docs, "_cfg", lambda k, d: "" if k == "document_watch_folders" else d)
     res = await docs.scan_watch_folders(fake_hass)
     assert res["ok"] is True and res["watched"] == 0
+
+
+@pytest.mark.parametrize("payload", [None, "", "aGV!sbG8=", "aGVsbG8=extra", "%%%%"])
+def test_invalid_upload_never_overwrites_existing_file(docs, tmp_path, monkeypatch, payload):
+    monkeypatch.setattr(docs, "DOCS_DIR", str(tmp_path))
+    existing = tmp_path / "manual.txt"
+    existing.write_text("original")
+    assert not docs.save_uploaded_file(existing.name, payload)["ok"]
+    assert existing.read_text() == "original"
+
+
+def test_upload_size_bound_covers_base64_padding_and_caps_allocation(docs, tmp_path, monkeypatch):
+    monkeypatch.setattr(docs, "DOCS_DIR", str(tmp_path))
+    monkeypatch.setattr(docs, "_MAX_FILE_MB", 0.000004)
+    long_name = "a" * 200 + ".PDF"
+    saved = docs.save_uploaded_file(long_name, _b64.b64encode(b"1234"))
+    assert saved["ok"] and len(saved["filename"]) == 180 and saved["filename"].endswith(".PDF")
+    assert not docs.save_uploaded_file("big.txt", _b64.b64encode(b"12345"))["ok"]
+    monkeypatch.setattr(_b64, "b64decode", lambda *a, **kw: pytest.fail("should not decode"))
+    assert "exceeds" in docs.save_uploaded_file("big.txt", "A" * 12)["error"]
