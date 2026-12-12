@@ -35,7 +35,7 @@ Everything past this point — vision, doorbell analysis, the Iron Man HUD's liv
 
 **Web research & schedule awareness.** Ask about the outside world — current events, facts, "what's the latest on…" — and JARVIS looks it up (DuckDuckGo out of the box, no key; or a self-hosted SearXNG). It reads your `calendar.*` entities too, surfacing upcoming events and flagging conflicts — overlaps and tight back-to-back transitions.
 
-**Answers from your own paperwork.** Drop appliance manuals and receipts (PDF, `.txt`, `.md`) into `/config/jarvis/documents`, then ask "what's the filter size for the furnace?" or "when did we buy the dishwasher?" — JARVIS answers from your documents and cites the source. Keyword retrieval out of the box; with Ollama, flip on **semantic search** for meaning-based matching, with nothing extra to install.
+**Answers from your own paperwork.** Drop appliance manuals and receipts (PDF, `.txt`, `.md`) into `/config/jarvis/documents`, then ask "what's the filter size for the furnace?" or "when did we buy the dishwasher?" — JARVIS answers from your documents and cites the source. Keyword search works out of the box. Enable **semantic search** with Ollama to combine exact terms with matches by meaning. A passage found by both methods appears once. New receipts and model numbers remain searchable by keyword while Ollama is offline.
 
 **The JARVIS voice.** Modelled on Stark's JARVIS: dry, precise, unflappable, quietly witty — and strictly situational about it. The wit is a scalpel, not a hammer, and it goes silent the instant something is wrong. JARVIS does not quip during a smoke alarm. A **banter level** setting (plain / dry / full) tunes how much character surfaces, and urgent and grave events always speak plainly regardless.
 
@@ -137,7 +137,7 @@ tools the agent invokes on its own; most also have a panel control.
 
 **Web & your documents**
 - Look up the outside world (`web_research`) — DuckDuckGo out of the box, or a self-hosted SearXNG.
-- Answer from your own manuals and receipts (`search_documents`, `ingest_documents`) — keyword out of the box, or Ollama-embedded semantic search.
+- Answer from your own manuals and receipts (`search_documents`, `ingest_documents`) — keyword search by default, with optional hybrid retrieval using Ollama. After changing embedding models, run **Ingest** again to rebuild the library’s vectors.
 
 **Cameras & vision**
 - Look at a camera on demand and describe it (`look_at_camera`); report who's recognized at the door (`who_do_you_see`).

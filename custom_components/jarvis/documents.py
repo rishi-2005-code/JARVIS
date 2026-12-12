@@ -655,27 +655,54 @@ async def save_and_ingest_upload_from_path(hass, path: str) -> dict:
     return out
 
 
+def _merge_hits(local: list[dict], semantic: list[dict], k: int) -> list[dict]:
+    """Reciprocal rank fusion across incomparable keyword and cosine scores.
+
+    Break exact ties in favor of local matches (e.g. model numbers). Never
+    present a rank-fusion weight as a percentage in the panel.
+    """
+    hits = {}
+    weights = {}
+    local_engine = "chroma" if _chroma_ok else "keyword"
+    for engine, results in ((local_engine, local), ("semantic", semantic)):
+        seen = set()
+        for rank, hit in enumerate(results, start=1):
+            # FTS returns chunk IDs as strings, vectors use integers.
+            key = (hit["source"], str(hit["chunk"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            if key in hits:
+                if hit["text"] != hits[key]["text"]:
+                    continue  # a concurrent replacement cannot corroborate old text
+                hits[key]["engine"] = "hybrid"
+                hits[key]["score"] = hit.get("score")
+            else:
+                hits[key] = {**hit, "engine": engine}
+            weights[key] = weights.get(key, 0.0) + 1.0 / (60 + rank)
+    order = sorted(hits, key=weights.get, reverse=True)
+    return [hits[key] for key in order[:k]]
+
+
 async def search_documents_async(hass, query: str, k: int = 4) -> list[dict]:
-    """Retrieve document chunks, preferring Ollama semantic search when enabled,
-    falling back to keyword (FTS) otherwise (v6.57.0)."""
+    """Combine local and optional Ollama results, retaining local-only matches."""
     k = _search_limit(k)
     if not isinstance(query, str) or not query.strip() or not k:
         return []
     from . import embeddings
-    if embeddings.is_enabled():
-        qvec = await embeddings.embed_one(hass, query)
-        if qvec:
-            hits = await hass.async_add_executor_job(
-                embeddings.search_vectors, qvec, k)
-            if hits:
-                for h in hits:
-                    h["engine"] = "semantic"
-                return hits
-    # fall back to keyword
-    hits = await hass.async_add_executor_job(search_documents, query, k)
-    for h in hits:
-        h["engine"] = "keyword"
-    return hits
+    enabled = embeddings.is_enabled()
+    depth = min(k * 2, 20) if enabled else k
+    semantic = []
+    if enabled:
+        try:
+            model = embeddings._model()
+            qvec = await embeddings.embed_one(hass, query)
+            if qvec and model == embeddings._model():
+                semantic = await _run_blocking(hass, embeddings.search_vectors, qvec, depth)
+        except Exception as exc:
+            _LOGGER.debug("semantic query unavailable: %s", type(exc).__name__)
+    local = await _run_blocking(hass, search_documents, query, depth)
+    return _merge_hits(local, semantic, k)
 
 
 def ingest_directory(directory: str | None = None, include_chunks: bool = False) -> dict:

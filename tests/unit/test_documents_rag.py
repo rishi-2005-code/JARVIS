@@ -513,3 +513,45 @@ async def test_offline_rescan_keeps_only_unchanged_embeddings(
     assert not result["semantic"] and result["semantic_error"]
     assert [h["source"] for h in local_vectors.search_vectors([1, 0])] == ["two.txt"]
     assert fts_docs.search_documents("wording")[0]["source"] == "one.txt"
+
+
+def test_fusion_rewards_agreement_once_per_engine(fts_docs):
+    first = {"source": "other", "chunk": "0", "text": "other"}
+    pump = {"source": "manual", "chunk": "0", "text": "pump details"}
+    semantic = {"source": "related", "chunk": 1, "text": "related"}
+    hits = fts_docs._merge_hits(
+        [first, first, pump], [semantic, {**pump, "chunk": 0, "score": 0.84}], 3)
+    assert [h["source"] for h in hits] == ["manual", "other", "related"]
+    assert hits[0]["engine"] == "hybrid" and hits[0]["score"] == 0.84
+    assert "engine" not in first and "engine" not in pump
+
+
+async def test_semantic_search_keeps_unembedded_model_numbers(
+        fts_docs, local_vectors, tmp_path, fake_hass, monkeypatch):
+    manual = tmp_path / "pump.txt"
+    manual.write_text("model QZ318")
+    assert fts_docs.ingest_file(str(manual))["ok"]
+    local_vectors.store_vectors("other.txt", ["unrelated"], [[1.0]], "then")
+
+    async def query(hass, text):
+        return [1.0]
+
+    monkeypatch.setattr(local_vectors, "embed_one", query)
+    hits = await fts_docs.search_documents_async(fake_hass, "QZ318", 2)
+    assert [h["engine"] for h in hits] == ["keyword", "semantic"]
+    assert hits[0]["text"] == "model QZ318"
+    assert len(await fts_docs.search_documents_async(fake_hass, "QZ318", 1)) == 1
+
+
+async def test_keyword_search_survives_provider_exception(
+        fts_docs, local_vectors, fake_hass, tmp_path, monkeypatch):
+    source = tmp_path / "pump.txt"
+    source.write_text("impeller")
+    fts_docs.ingest_file(str(source))
+
+    async def offline(*args):
+        raise TimeoutError
+
+    monkeypatch.setattr(local_vectors, "embed_one", offline)
+    hits = await fts_docs.search_documents_async(fake_hass, "impeller")
+    assert hits[0]["engine"] == "keyword" and hits[0]["source"] == source.name
