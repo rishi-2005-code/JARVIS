@@ -293,3 +293,24 @@ def test_power_sensor_candidates_lists_power_only(energy):
     assert "sensor.temp" not in ents
     grid = next(c for c in cands if c["entity"] == "sensor.grid")
     assert grid["watts"] == 2800
+
+
+@pytest.mark.parametrize("raw, unit", [
+    ("NaN", "W"), ("-inf", "W"), ("1e308", "kW"), ("640", "kWh"),
+    ("unknown", "W"), ("100", 123), (True, "W"),
+])
+def test_unreadable_power_does_not_break_status(energy, monkeypatch, raw, unit):
+    monkeypatch.setattr(energy, "_cfg", _cfg_map(energy, {
+        "energy_power_sensor": "sensor.grid",
+        "appliances": [{"entity": "sensor.grid"}],
+    }))
+    states = {
+        "sensor.grid": _State(raw, unit, "sensor.grid", device_class="power"),
+        "sensor.pv": _State("-1.25", " kW ", "sensor.pv"),
+    }
+    report = energy.power_status(None, states)
+    assert report["watts"] is None and not report["over_peak"]
+    assert report["running"] == []
+    assert report["candidates"][-1]["watts"] == -1250
+    assert not any(c["watts"] is not None and c["entity"] == "sensor.grid"
+                   for c in report["candidates"])

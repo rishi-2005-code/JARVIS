@@ -28,6 +28,7 @@ Nothing here raises to the caller; every entry point returns a status dict.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Optional
 
 _LOGGER = logging.getLogger(__name__)
@@ -237,6 +238,24 @@ def _never_shed(entity_id: str, name: str) -> bool:
 
 # ── current power picture (reuses appliance_monitor's meter discovery) ───────
 
+def _power_unit(state) -> str:
+    attrs = getattr(state, "attributes", None) or {}
+    return str(attrs.get("unit_of_measurement") or "").strip().lower()
+
+
+def _watts(state) -> Optional[float]:
+    """Read signed instantaneous power. Legacy configured meters may omit units."""
+    raw = getattr(state, "state", None)
+    unit = _power_unit(state)
+    if unit not in ("w", "kw", "") or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw) * (1000 if unit == "kw" else 1)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def _read_whole_home_watts(hass, states=None) -> tuple[Optional[float], str]:
     """Current whole-home power in watts (SIGNED — positive is grid import /
     consumption, negative is export), plus the source entity. (None, eid|'') when
@@ -273,18 +292,7 @@ def _read_whole_home_watts(hass, states=None) -> tuple[Optional[float], str]:
         return None, ""
 
     st = states.get(eid) if states is not None else hass.states.get(eid)
-    if st is None:
-        return None, eid
-    try:
-        val = float(st.state)
-        unit = (st.attributes.get("unit_of_measurement") or "").lower()
-        if unit == "kw":
-            val *= 1000.0
-        elif unit not in ("w", ""):
-            return None, eid  # not a power reading we understand
-        return val, eid
-    except (ValueError, TypeError):
-        return None, eid
+    return _watts(st), eid
 
 
 def power_sensor_candidates(hass, states=None) -> list:
@@ -303,13 +311,10 @@ def power_sensor_candidates(hass, states=None) -> list:
                 continue
             attrs = getattr(st, "attributes", {}) or {}
             dc = attrs.get("device_class", "")
-            unit = (attrs.get("unit_of_measurement") or "").lower()
-            if dc != "power" and unit not in ("w", "kw"):
+            unit = _power_unit(st)
+            if unit not in ("w", "kw") and not (dc == "power" and not unit):
                 continue
-            try:
-                w = float(st.state) * (1000.0 if unit == "kw" else 1.0)
-            except (ValueError, TypeError):
-                w = None
+            w = _watts(st)
             out.append({"entity": eid,
                         "name": attrs.get("friendly_name") or eid,
                         "watts": round(w) if w is not None else None})
@@ -408,20 +413,11 @@ def _running_appliances(hass, states=None) -> list[dict]:
             continue
         name = str(ap.get("name", "") or "")
         eid = str(ap.get("entity", "") or "")
-        watts = 0.0
-        running = False
-        if eid:
-            st = states.get(eid) if states is not None else hass.states.get(eid)
-            if st is not None:
-                try:
-                    watts = float(st.state)
-                    unit = (st.attributes.get("unit_of_measurement") or "").lower()
-                    if unit == "kw":
-                        watts *= 1000.0
-                    running = watts > 50.0     # drawing meaningfully
-                except (ValueError, TypeError):
-                    pass
-        if running:
+        if not eid:
+            continue
+        st = states.get(eid) if states is not None else hass.states.get(eid)
+        watts = _watts(st)
+        if watts is not None and watts > 50.0:
             out.append({
                 "name": name, "entity": eid, "watts": round(watts),
                 "shed_ok": not _never_shed(eid, name),
