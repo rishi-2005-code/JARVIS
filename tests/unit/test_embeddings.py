@@ -342,3 +342,36 @@ def test_vector_write_failure_preserves_previous_revision(emb):
     assert emb.store_vectors("pump", ["new", "bad"], [[1], [1, 1]], "after") == 0
     assert emb.vector_count() == 1
     assert emb.search_vectors([1])[0]["text"] == "old"
+
+
+def test_vector_search_filters_model_and_dimension_before_unpacking(emb, monkeypatch):
+    assert emb.init_store()
+    monkeypatch.setattr(emb, "_model", lambda: "old")
+    emb.store_vectors("old.txt", ["different model"], [[1, 0]], "old")
+    monkeypatch.setattr(emb, "_model", lambda: "current")
+    emb.store_vectors("short.txt", ["different dimension"], [[1]], "old")
+    emb.store_vectors("current.txt", ["right model"], [[1, 1]], "new")
+    unpack = emb._unpack
+    decoded = []
+
+    def tracked(blob):
+        decoded.append(blob)
+        return unpack(blob)
+
+    monkeypatch.setattr(emb, "_unpack", tracked)
+    assert [r["text"] for r in emb.search_vectors([1, 0])] == ["right model"]
+    assert len(decoded) == 1
+
+
+def test_malformed_rows_do_not_hide_healthy_matches(emb):
+    import sqlite3
+    from contextlib import closing
+
+    emb.init_store()
+    emb.store_vectors("a", list("abcde"), [[1, 0]] * 5, "now")
+    with closing(sqlite3.connect(emb._DB_PATH)) as conn, conn:
+        conn.execute("UPDATE doc_vectors SET vec = ? WHERE chunk = 0", (b"bad",))
+        conn.execute("UPDATE doc_vectors SET vec = ? WHERE chunk = 1", (emb._pack([math.nan, 0]),))
+    assert [r["text"] for r in emb.search_vectors([1, 0], 2)] == ["c", "d"]
+    assert not emb.search_vectors([1, 0], -1)
+    assert not emb.search_vectors([math.inf, 0])

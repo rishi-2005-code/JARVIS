@@ -21,6 +21,7 @@ or the embed model isn't reachable. Nothing here raises to the caller.
 """
 from __future__ import annotations
 
+import heapq
 import logging
 import math
 import sqlite3
@@ -196,31 +197,34 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 
 def search_vectors(query_vec: list[float], k: int = 4) -> list[dict]:
-    """Top-k stored chunks by cosine similarity to query_vec."""
-    if not query_vec:
-        return []
-    try:
-        conn = sqlite3.connect(_DB_PATH)
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT source, chunk, content, vec FROM doc_vectors").fetchall()
-        conn.close()
-    except Exception as exc:
-        _LOGGER.debug("doc_vectors read failed: %s", exc)
+    """Stream compatible rows and keep only the best k positive matches."""
+    if not _valid_vector(query_vec) or type(k) is not int or k <= 0:
         return []
 
-    scored = []
-    for r in rows:
-        score = _cosine(query_vec, _unpack(r["vec"]))
-        scored.append((score, r))
-    scored.sort(key=lambda t: t[0], reverse=True)
-    out = []
-    for score, r in scored[:k]:
-        if score <= 0:
-            continue
-        out.append({"text": r["content"], "source": r["source"],
-                    "chunk": r["chunk"], "score": round(score, 3)})
-    return out
+    def scored(rows):
+        for row in rows:
+            blob = row["vec"]
+            if not isinstance(blob, bytes) or len(blob) != 4 * len(query_vec):
+                continue
+            score = _cosine(query_vec, _unpack(blob))
+            if math.isfinite(score) and score > 0:
+                yield score, row
+
+    try:
+        with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT source, chunk, content, vec FROM doc_vectors "
+                "WHERE model = ? AND dim = ? ORDER BY id",
+                (_model(), len(query_vec)),
+            )
+            best = heapq.nlargest(min(k, 20), scored(rows), key=lambda item: item[0])
+        return [{"text": row["content"], "source": row["source"],
+                 "chunk": row["chunk"], "score": round(score, 3)}
+                for score, row in best]
+    except sqlite3.Error as exc:
+        _LOGGER.debug("doc_vectors read failed: %s", exc)
+        return []
 
 
 # ── Ollama embedding calls (async, aiohttp — no new deps) ────────────────────
