@@ -2,13 +2,20 @@
 vector math (pack/unpack/cosine), the SQLite vector store, and the async embed
 path with a mocked Ollama HTTP session. No network and no chromadb needed."""
 import math
+import sys
+import types
 
 import pytest
 
 
 @pytest.fixture
 def emb(load, tmp_path, monkeypatch):
+    # Keep this file runnable in the minimal unit environment without relying
+    # on test_bootstrap being collected first. HTTP is always supplied by fakes.
+    if "aiohttp" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "aiohttp", types.SimpleNamespace(ClientTimeout=lambda **kw: None))
     m = load("embeddings")
+    monkeypatch.setattr(m, "_EMBED_LAST_ERROR", [""])
     # point the store at a temp DB so tests don't touch /config
     monkeypatch.setattr(m, "_DB_PATH", str(tmp_path / "jarvis.db"))
     return m
@@ -288,3 +295,31 @@ async def test_probe_surfaces_specific_error(emb, fake_hass, monkeypatch):
     res = await emb.probe(fake_hass)
     assert res["ok"] is False
     assert "pull" in res["error"].lower()
+
+
+@pytest.mark.parametrize("bad", [
+    [], [0, 0], [True, 1], ["1", 0], [math.nan, 0], [math.inf, 1],
+    [1e80, 1], [1e-90, 0], None, {"embedding": [1, 2]},
+])
+async def test_invalid_provider_vectors_are_not_recorded_as_success(emb, fake_hass, monkeypatch, bad):
+    async def batch(*args):
+        return [bad]
+
+    reports = []
+    monkeypatch.setattr(emb, "_embed_batch", batch)
+    monkeypatch.setattr(emb, "_record_health", lambda *args: reports.append(args))
+    assert await emb.embed_texts(fake_hass, ["one"]) is None
+    assert not reports[0][0] and "invalid" in reports[0][1]
+    assert await emb.embed_one(fake_hass, "probe", _is_probe=True) is None
+    assert len(reports) == 1
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+async def test_mixed_dimensions_fail_within_and_across_batches(emb, fake_hass, monkeypatch, batch_size):
+    async def batch(session, base, model, texts):
+        return [[1.0] * len(text) for text in texts]
+
+    monkeypatch.setattr(emb, "_EMBED_BATCH", batch_size)
+    monkeypatch.setattr(emb, "_embed_batch", batch)
+    assert await emb.embed_texts(fake_hass, ["a", "ab"]) is None
+    assert "inconsistent" in emb._EMBED_LAST_ERROR[0]

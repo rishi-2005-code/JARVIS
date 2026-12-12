@@ -21,7 +21,6 @@ or the embed model isn't reachable. Nothing here raises to the caller.
 """
 from __future__ import annotations
 
-import json
 import logging
 import math
 import sqlite3
@@ -99,6 +98,18 @@ def _pack(vec: list[float]) -> bytes:
 
 def _unpack(blob: bytes) -> list[float]:
     return list(struct.unpack(f"<{len(blob) // 4}f", blob))
+
+
+def _valid_vector(vector, dim: int | None = None) -> bool:
+    """Cosine needs a nonzero vector of finite, float32-compatible numbers."""
+    if not isinstance(vector, list) or not vector or (dim is not None and len(vector) != dim):
+        return False
+    nonzero = False
+    for value in vector:
+        if type(value) not in (int, float) or not abs(value) <= 3.4028234663852886e38:
+            return False
+        nonzero |= abs(value) >= 2 ** -149
+    return nonzero
 
 
 def init_store() -> bool:
@@ -228,20 +239,27 @@ async def embed_texts(hass, texts: list[str], _is_probe: bool = False) -> Option
     base = _ollama_base()
     if not base or not texts:
         return None
-    import aiohttp
     from homeassistant.helpers.aiohttp_client import async_get_clientsession
     session = async_get_clientsession(hass)
     model = _model()
 
     out: list[list[float]] = []
+    dim = None
     for i in range(0, len(texts), _EMBED_BATCH):
         batch = texts[i:i + _EMBED_BATCH]
         vecs = await _embed_batch(session, base, model, batch)
+        if vecs is not None:
+            if (not isinstance(vecs, list) or len(vecs) != len(batch)
+                    or not _valid_vector(vecs[0], dim)
+                    or any(not _valid_vector(v, len(vecs[0])) for v in vecs[1:])):
+                _EMBED_LAST_ERROR[0] = f"model '{model}' returned invalid or inconsistent vectors"
+                vecs = None
         if vecs is None:
             if not _is_probe:
                 reason = _EMBED_LAST_ERROR[0] or "Ollama embed call returned no vectors"
                 _record_health(False, reason)
             return None
+        dim = len(vecs[0])
         out.extend(vecs)
     if not _is_probe:
         _EMBED_LAST_ERROR[0] = ""      # success clears the sticky error
