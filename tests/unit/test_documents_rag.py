@@ -381,3 +381,35 @@ def test_initialization_retries_when_storage_recovers(docs, monkeypatch, tmp_pat
     assert not docs.library_status()["fts"]
     (tmp_path / "sub").mkdir()
     assert docs.library_status()["fts"]
+
+
+def test_delete_after_restart_clears_exact_unicode_source(fts_docs, load, tmp_path, monkeypatch):
+    doc = tmp_path / "café.txt"
+    other = tmp_path / "caf_.txt"
+    doc.write_text("original")
+    other.write_text("other")
+    assert fts_docs.ingest_file(str(doc))["ok"]
+    emb = load("embeddings")
+    monkeypatch.setattr(emb, "_DB_PATH", fts_docs._DB_PATH)
+    assert emb.init_store()
+    emb.store_vectors(doc.name, ["original"], [[1.0]], "then")
+    monkeypatch.setattr(fts_docs, "_initialized", False)
+    monkeypatch.setattr(fts_docs, "_fts_ok", False)
+    assert fts_docs.delete_source(doc.name)["ok"]
+    assert not doc.exists() and other.exists()
+    assert fts_docs.search_documents("original") == [] and emb.vector_count() == 0
+    assert fts_docs.delete_source(doc.name)["ok"]
+
+
+def test_delete_never_retargets_paths_or_purges_on_unlink_failure(fts_docs, tmp_path, monkeypatch):
+    path = tmp_path / "keep.txt"
+    path.write_text("preserved")
+    assert fts_docs.ingest_file(str(path))["ok"]
+    assert not fts_docs.delete_source("../keep.txt")["ok"] and path.exists()
+
+    def denied(*args, **kwargs):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(fts_docs.Path, "unlink", denied)
+    assert not fts_docs.delete_source(path.name)["ok"]
+    assert fts_docs.search_documents("preserved")

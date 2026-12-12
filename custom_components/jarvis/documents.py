@@ -205,44 +205,42 @@ def _doc_id(source: str, idx: int, chunk: str) -> str:
 
 # ── ingest ───────────────────────────────────────────────────────────────────
 
-def _forget_source(source: str) -> None:
-    """Remove all chunks for a source before re-ingesting (idempotent re-scan)."""
+def _purge_index(source: str, path: Path) -> None:
+    """Clean up optional indexes, including ones created by earlier settings."""
+    with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "document_fts" in tables:
+            conn.execute("DELETE FROM document_fts WHERE source = ?", (source,))
+        if "doc_vectors" in tables:
+            conn.execute("DELETE FROM doc_vectors WHERE source = ?", (source,))
+        if "document_watch_seen" in tables:
+            conn.execute("DELETE FROM document_watch_seen WHERE path = ?", (str(path),))
     if _chroma_ok and _collection is not None:
-        try:
-            _collection.delete(where={"source": source})
-        except Exception as exc:
-            _LOGGER.debug("doc forget (chroma) failed: %s", exc)
-    if _fts_ok:
-        try:
-            with sqlite3.connect(_DB_PATH, factory=ClosingConnection) as conn:
-                conn.execute("DELETE FROM document_fts WHERE source = ?", (source,))
-        except Exception as exc:
-            _LOGGER.debug("doc forget (fts) failed: %s", exc)
+        _collection.delete(where={"source": source})
 
 
 def delete_source(filename: str) -> dict:
-    """Remove a document entirely: delete its file from DOCS_DIR and purge all
-    its chunks from FTS/chroma and its vectors from the embedding store. Returns
-    {"ok", "filename", "error"?}. Never raises."""
-    safe = _safe_filename(filename)
-    if not safe:
+    """Delete exactly the listed source. A missing file still needs index cleanup."""
+    # Unlike an upload, a delete must never transform a name into another file.
+    if (not isinstance(filename, str) or any(c in filename for c in "/\\\0")
+            or Path(filename).suffix.lower() not in _SUPPORTED):
         return {"ok": False, "error": "invalid filename"}
-    # purge chunks (FTS + chroma)
-    _forget_source(safe)
-    # purge vectors
-    try:
-        from . import embeddings
-        embeddings.forget_source(safe)
-    except Exception:
-        pass
-    # remove the file
-    try:
-        p = Path(DOCS_DIR) / safe
-        if p.exists():
-            p.unlink()
-    except Exception as exc:
-        return {"ok": False, "filename": safe, "error": f"file remove failed: {exc}"}
-    return {"ok": True, "filename": safe}
+    with _INGEST_LOCK:
+        _ensure_init()
+        if not _initialized:
+            return {"ok": False, "filename": filename, "error": "index unavailable"}
+        path = Path(DOCS_DIR) / filename
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            return {"ok": False, "filename": filename, "error": f"file remove failed: {exc}"}
+        try:
+            _purge_index(filename, path)
+        except Exception as exc:
+            _LOGGER.warning("doc index cleanup failed: %s", exc)
+            return {"ok": False, "filename": filename,
+                    "error": "File removed. Retry deletion to finish index cleanup."}
+    return {"ok": True, "filename": filename}
 
 
 def ingest_file(path: str) -> dict:

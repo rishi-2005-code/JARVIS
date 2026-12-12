@@ -2807,3 +2807,16 @@ async def test_ws_faces_write_actions_require_admin(fake_hass, monkeypatch):
     await websocket.ws_faces(fake_hass, conn,
                              {"id": 9, "action": "correct_llm_guess", "name": "Sam"})
     assert conn.error is not None and conn.result is None
+
+
+async def test_failed_document_delete_reaches_panel(fake_hass, monkeypatch):
+    websocket = _load_websocket_module()
+    _install_jc_module(monkeypatch, "documents", types.SimpleNamespace(
+        delete_source=lambda filename: {"ok": False, "error": "index unavailable"},
+    ))
+    connection = _Conn()
+    await websocket.ws_documents(fake_hass, connection, {
+        "id": 67, "action": "delete", "filename": "notes.txt",
+    })
+    assert connection.error == (67, "delete_failed", "index unavailable")
+    assert connection.result is None

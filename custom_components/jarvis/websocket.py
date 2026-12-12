@@ -3940,8 +3940,11 @@ async def ws_documents(
         elif action == "delete":
             res = await hass.async_add_executor_job(
                 documents.delete_source, msg.get("filename", ""))
-            if res.get("ok"):
-                jarvis_log("AGENT", f"document removed: {msg.get('filename')}")
+            if not res.get("ok"):
+                connection.send_error(msg["id"], "delete_failed",
+                                      res.get("error") or "Could not delete document")
+                return
+            jarvis_log("AGENT", f"document removed: {msg.get('filename')}")
         else:  # search
             hits = await documents.search_documents_async(
                 hass, msg.get("query", ""), 5)
