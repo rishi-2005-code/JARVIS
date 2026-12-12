@@ -468,29 +468,29 @@ def evaluate_for_proactive(hass) -> Optional[dict]:
 
     agency = st["agency"]
     kw = st["kw"]
-    names = " and ".join(a["name"] for a in sheddable[:2] if a["name"]) or "two high-draw loads"
+    names = " and ".join(a.get("name") or a["entity"] for a in sheddable[:2])
+    # Import includes other loads and can be offset by local generation.
+    # Attribute the meter reading to the home, even when naming two loads.
+    status = f"The home is importing {kw:.2f} kW with {names} running."
     defer = sheddable[0]  # highest-draw sheddable load
 
     if agency == AGENCY_AUTONOMOUS:
         return {
             "type": "energy_shed", "urgency": "low", "auto_act": True,
             "entity_id": defer["entity"],
-            "message": f"{names} are both running at {kw:.1f} kW. I'll ease the "
-                       f"peak by holding {defer['name']} for now.",
+            "message": f"{status} I'll hold {defer['name']} for now to reduce the peak.",
             "energy": True,
         }
     if agency == AGENCY_OPT_IN:
         return {
             "type": "energy_shed_offer", "urgency": "low", "auto_act": False,
             "entity_id": defer["entity"],
-            "message": f"{names} are drawing {kw:.1f} kW together. Want me to "
-                       f"hold {defer['name']} until the load drops?",
+            "message": f"{status} Want me to hold {defer['name']} until the load drops?",
             "energy": True,
         }
     # advisory
     return {
         "type": "energy_advice", "urgency": "low", "auto_act": False,
-        "message": f"Heads up — {names} are running at {kw:.1f} kW, over your "
-                   f"peak. Staggering them would help.",
+        "message": f"{status} Staggering them would help reduce peak demand.",
         "energy": True,
     }

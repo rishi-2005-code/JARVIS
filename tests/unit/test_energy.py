@@ -381,3 +381,17 @@ def test_duplicate_alias_and_live_name_preserve_protection(energy, monkeypatch, 
     })
     assert [r["entity"] for r in running] == ["sensor.two", "sensor.one"]
     assert not any(r["shed_ok"] for r in running)
+
+
+@pytest.mark.parametrize("agency", ["advisory", "opt_in", "autonomous"])
+def test_proactive_message_attributes_grid_draw_to_home(energy, monkeypatch, agency):
+    monkeypatch.setattr(energy, "_cfg", _cfg_map(energy, {
+        "energy_agency": agency, "energy_power_sensor": "sensor.grid",
+        "appliances": [{"entity": "sensor.oven", "name": "Oven"},
+                       {"entity": "sensor.dryer", "name": "Dryer"}],
+    }))
+    hass = _Hass({"sensor.grid": _State("9120"), "sensor.oven": _State("3000"),
+                  "sensor.dryer": _State("2400")})
+    offer = energy.evaluate_for_proactive(hass)
+    assert "home is importing 9.12 kW with Oven and Dryer running" in offer["message"]
+    assert offer["auto_act"] == (agency == "autonomous")
