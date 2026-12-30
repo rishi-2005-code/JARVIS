@@ -1,10 +1,10 @@
-# JARVIS traction report — 2026-12-29
+# JARVIS traction report — 2026-12-30
 
 Generated daily by `.github/workflows/traffic.yml`. What to do with these
 numbers lives in `docs/GROWTH.md` on the default branch. Clone counts
 include CI checkouts, so treat views and referrers as the audience signal.
 
-## 7 days to 2026-12-28 vs the 7 before
+## 7 days to 2026-12-29 vs the 7 before
 
 | Metric | Last 7d | Prior 7d | Change |
 |---|---:|---:|---:|
@@ -20,7 +20,7 @@ include CI checkouts, so treat views and referrers as the audience signal.
 | Stars | 0 | +0 | +0 |
 | Forks | 0 | +0 | +0 |
 | Watchers | 0 | +0 | +0 |
-| HA analytics installs | 291 | +14 | +72 |
+| HA analytics installs | 292 | +9 | +73 |
 | Release asset downloads | 0 | +0 | +0 |
 
 ## HA forum thread
